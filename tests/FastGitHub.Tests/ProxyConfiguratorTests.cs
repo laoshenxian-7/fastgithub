@@ -39,7 +39,7 @@ public sealed class ProxyConfiguratorTests
         configurator.Enable(18080);
 
         Assert.True(configurator.IsEnabled);
-        Assert.Equal(new SystemProxyState(1, "127.0.0.1:18080"), store.Current);
+        Assert.Equal(new SystemProxyState(1, "http://127.0.0.1:18080/proxy.pac"), store.Current);
         Assert.Equal(new SystemProxyState(0, "127.0.0.1:7897"), Assert.Single(store.Reads));
     }
 
@@ -55,7 +55,7 @@ public sealed class ProxyConfiguratorTests
         Assert.False(configurator.IsEnabled);
         Assert.Equal(new SystemProxyState(0, "127.0.0.1:7897"), store.Current);
         Assert.Equal(2, store.Writes.Count);
-        Assert.Equal(new SystemProxyState(1, "127.0.0.1:18081"), store.Writes[0]);
+        Assert.Equal(new SystemProxyState(1, "http://127.0.0.1:18081/proxy.pac"), store.Writes[0]);
         Assert.Equal(new SystemProxyState(0, "127.0.0.1:7897"), store.Writes[1]);
         Assert.Equal(2, store.NotifyCount);
     }

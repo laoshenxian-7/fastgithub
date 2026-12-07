@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -151,6 +152,12 @@ public sealed class LocalProxy : IDisposable
             }
             else if (Uri.TryCreate(parts[1], UriKind.Absolute, out Uri? uri) && uri.Host.Length > 0)
             {
+                if (string.Equals(uri.AbsolutePath, "/proxy.pac", StringComparison.OrdinalIgnoreCase))
+                {
+                    await WritePacAsync(stream);
+                    return;
+                }
+
                 int port = uri.Port < 0 ? (uri.Scheme == "https" ? 443 : 80) : uri.Port;
                 string originLine = $"{parts[0]} {uri.PathAndQuery} {parts[2]}";
                 await RelayAsync(stream, uri.Host, port, headers, originLine, ct);
@@ -174,6 +181,7 @@ public sealed class LocalProxy : IDisposable
     /// <summary>
     /// 解析目标地址并打通隧道。headers 为 null 表示 CONNECT（只需回 200），
     /// 否则是普通 HTTP 请求（需要把绝对地址改成原址形式再转发）。
+    /// 每个域名先记路径：直连可达就直连（保持原速），直连失败（被污染）才走 DoH 兜底。
     /// </summary>
     private async Task RelayAsync(
         NetworkStream clientStream,
@@ -183,22 +191,36 @@ public sealed class LocalProxy : IDisposable
         string? originRequestLine,
         CancellationToken ct)
     {
-        IReadOnlyList<string> ips;
-        try
-        {
-            ips = await _dns.ResolveAsync(host, ct);
-        }
-        catch (Exception)
-        {
-            await WriteRawAsync(clientStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
-            return;
-        }
+        var (useDoH, directClient, resolvedIps) = await DecidePathAsync(host, port, ct);
 
-        TcpClient? upstream = await ConnectUpstreamAsync(ips, port, ct);
-        if (upstream is null)
+        TcpClient? upstream;
+        if (useDoH)
         {
-            await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
-            return;
+            IReadOnlyList<string> ips = resolvedIps ?? await ResolveForRelay(host, clientStream, ct);
+            if (ips is null)
+            {
+                return;
+            }
+
+            upstream = await ConnectUpstreamAsync(ips, port, ct);
+            if (upstream is null)
+            {
+                await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
+                return;
+            }
+        }
+        else if (directClient is not null)
+        {
+            upstream = directClient;
+        }
+        else
+        {
+            upstream = await ConnectDirectUpstreamAsync(host, port, ct);
+            if (upstream is null)
+            {
+                await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
+                return;
+            }
         }
 
         using var _ = upstream;
@@ -233,6 +255,91 @@ public sealed class LocalProxy : IDisposable
         await Task.WhenAny(toUpstream, toClient);
         pumpCts.Cancel();
         await Task.WhenAll(toUpstream, toClient);
+    }
+
+    /// <summary>每个域名的访问路径记忆：直连可达走直连（保持原速），直连失败才走 DoH；5 分钟刷新一次。</summary>
+    private static readonly TimeSpan HostPathTtl = TimeSpan.FromMinutes(5);
+
+    private readonly ConcurrentDictionary<string, (bool UseDoH, DateTime ExpiresUtc)> _hostPath = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>决定这个域名走直连还是 DoH 兜底；首次访问时先探测直连（超时 1.5s，不干等）。</summary>
+    private async Task<(bool UseDoH, TcpClient? DirectClient, IReadOnlyList<string>? ResolvedIps)> DecidePathAsync(string host, int port, CancellationToken ct)
+    {
+        if (_hostPath.TryGetValue(host, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+        {
+            return (cached.UseDoH, null, null);
+        }
+
+        TcpClient? probe = await TryConnectDirectAsync(host, port, ct);
+        if (probe is not null)
+        {
+            _hostPath[host] = (false, DateTime.UtcNow.Add(HostPathTtl));
+            return (false, probe, null);
+        }
+
+        _hostPath[host] = (true, DateTime.UtcNow.Add(HostPathTtl));
+        return (true, null, null);
+    }
+
+    /// <summary>竞速没拿到 DoH 答案时的兜底解析；失败回 502 并返回 null。</summary>
+    private async Task<IReadOnlyList<string>?> ResolveForRelay(string host, NetworkStream clientStream, CancellationToken ct)
+    {
+        try
+        {
+            return await _dns.ResolveAsync(host, ct);
+        }
+        catch (Exception)
+        {
+            await WriteRawAsync(clientStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            return null;
+        }
+    }
+
+    /// <summary>用系统 DNS 直连目标；成功返回已建立的连接，失败返回 null。</summary>
+    private async Task<TcpClient?> TryConnectDirectAsync(string host, int port, CancellationToken ct)
+    {
+        IPAddress[] addresses;
+        try
+        {
+            addresses = await Dns.GetHostAddressesAsync(host, ct);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+
+        foreach (IPAddress address in addresses)
+        {
+            try
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                linked.CancelAfter(TimeSpan.FromSeconds(1.5));
+                var tcp = NewTcpClient();
+                await tcp.ConnectAsync(address, port, linked.Token);
+                return tcp;
+            }
+            catch (Exception)
+            {
+                // 这个地址连不上，试下一个。
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>缓存判定为直连可用后，每次请求重新直连（探测连接不能复用）。</summary>
+    private async Task<TcpClient?> ConnectDirectUpstreamAsync(string host, int port, CancellationToken ct)
+    {
+        return await TryConnectDirectAsync(host, port, ct);
+    }
+
+    private static TcpClient NewTcpClient()
+    {
+        var tcp = new TcpClient();
+        // GitHub 页面资源以小文件为主，16KB 收发缓冲足够；高并发时可省下每连接约 96KB 内核缓冲。
+        tcp.SendBufferSize = 16 * 1024;
+        tcp.ReceiveBufferSize = 16 * 1024;
+        return tcp;
     }
 
     /// <summary>单向搬运；对端关闭或长时间无数据即返回。</summary>
@@ -282,10 +389,7 @@ public sealed class LocalProxy : IDisposable
             {
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 linked.CancelAfter(_connectTimeout);
-                var tcp = new TcpClient();
-                // GitHub 页面资源以小文件为主，16KB 收发缓冲足够；高并发时可省下每连接约 96KB 内核缓冲。
-                tcp.SendBufferSize = 16 * 1024;
-                tcp.ReceiveBufferSize = 16 * 1024;
+                var tcp = NewTcpClient();
                 await tcp.ConnectAsync(IPAddress.Parse(ip), port, linked.Token);
                 return tcp;
             }
@@ -361,6 +465,23 @@ public sealed class LocalProxy : IDisposable
 
             builder.Append((char)_oneByte[0]);
         }
+    }
+
+    /// <summary>系统代理用 PAC 分流：GitHub 相关域名走本程序加速，其余流量直连（不增加本程序负担）。</summary>
+    private async Task WritePacAsync(NetworkStream stream)
+    {
+        string js = $$"""
+function FindProxyForURL(url, host) {
+  if (host == "github.com" || shExpMatch(host, "*.github.com") || shExpMatch(host, "*.githubusercontent.com")) {
+    return "PROXY 127.0.0.1:{{Port}}";
+  }
+  return "DIRECT";
+}
+""";
+        byte[] bytes = Encoding.ASCII.GetBytes(
+            $"HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {js.Length}\r\nConnection: close\r\n\r\n{js}");
+        await stream.WriteAsync(bytes.AsMemory());
+        await stream.FlushAsync();
     }
 
     private static async Task WriteRawAsync(NetworkStream stream, string text)

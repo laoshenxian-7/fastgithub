@@ -67,7 +67,8 @@ public sealed class ProxyConfigurator
     public void Enable(int port)
     {
         _original ??= _store.Read();
-        _store.Write(new SystemProxyState(1, $"127.0.0.1:{port}"));
+        // PAC 分流：GitHub 域名走本程序加速，其余流量直连，避免拖慢其他网站。
+        _store.Write(new SystemProxyState(1, $"http://127.0.0.1:{port}/proxy.pac"));
         _store.NotifySettingsChanged();
         IsEnabled = true;
     }

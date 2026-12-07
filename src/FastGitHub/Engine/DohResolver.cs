@@ -87,9 +87,14 @@ public sealed class DohResolver : IDnsLookup, IDisposable
 
         lock (_gate)
         {
-            if (_cache.TryGetValue(name, out var hit) && hit.ExpiresUtc > DateTime.UtcNow)
+            if (_cache.TryGetValue(name, out var hit))
             {
-                return WithGitHubFallbacks(name, hit.Ips);
+                if (hit.ExpiresUtc > DateTime.UtcNow)
+                {
+                    return WithGitHubFallbacks(name, hit.Ips);
+                }
+
+                _cache.Remove(name); // 过期即清，避免浏览器加载大量域名时缓存无限增长
             }
         }
 

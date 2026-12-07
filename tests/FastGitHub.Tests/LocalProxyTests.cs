@@ -131,7 +131,7 @@ public sealed class LocalProxyTests : IAsyncLifetime
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         NetworkStream stream = client.GetStream();
         await stream.WriteAsync(Encoding.ASCII.GetBytes(
-            $"GET http://127.0.0.1:{targetPort}/path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"));
+            $"GET http://no-such-host.invalid:{targetPort}/path HTTP/1.1\r\nHost: no-such-host.invalid\r\nConnection: close\r\n\r\n"));
 
         using var reader = new StreamReader(stream, Encoding.ASCII);
         string? statusLine = await reader.ReadLineAsync();
@@ -153,6 +153,48 @@ public sealed class LocalProxyTests : IAsyncLifetime
         Assert.True(proxy.Port > takenPort);
         using var probe = new TcpClient();
         await probe.ConnectAsync(IPAddress.Loopback, proxy.Port);
+    }
+
+    /// <summary>PAC 分流文件：系统代理只把 GitHub 域名引到本程序，其余直连。</summary>
+    [Fact]
+    public async Task Pac_file_advertises_local_proxy_port()
+    {
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET http://127.0.0.1/proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+        byte[] buffer = new byte[2048];
+        using var linked = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        int read = await stream.ReadAsync(buffer, linked.Token);
+        string body = Encoding.ASCII.GetString(buffer, 0, read);
+
+        Assert.Contains("200 OK", body);
+        Assert.Contains($"PROXY 127.0.0.1:{proxy.Port}", body);
+    }
+
+    /// <summary>直连优先：系统 DNS 解析不了（被污染）的域名自动走 DoH 兜底打通。</summary>
+    [Fact]
+    public async Task Connect_falls_back_to_doh_when_direct_fails()
+    {
+        using var target = _target!;
+        int targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
+        TcpClient? serverClient = null;
+        _ = Task.Run(async () => { serverClient = await target.AcceptTcpClientAsync(); });
+
+        // host 用一个系统 DNS 解析不了的域名：直连探测失败 → 注入的 DoH 答案兜底。
+        using var proxy = new LocalProxy(new FixedDns(_targetIp!), preferredPort: 0, connectTimeout: TimeSpan.FromSeconds(4));
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"CONNECT no-such-host.invalid:{targetPort} HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+        string head = await ReadResponseHeadAsync(client);
+        Assert.Contains("200 Connection Established", head);
+        serverClient?.Dispose();
     }
 
     private static async Task<string> ReadResponseHeadAsync(TcpClient client)
