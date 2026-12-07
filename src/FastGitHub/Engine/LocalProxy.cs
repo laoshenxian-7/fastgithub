@@ -1,8 +1,11 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace FastGitHub.Engine;
 
@@ -21,6 +24,13 @@ public sealed class LocalProxy : IDisposable
 
     private TcpListener? _listener;
     private CancellationTokenSource? _acceptCts;
+    private System.Threading.Timer? _trimTimer;
+
+    /// <summary>当前活跃隧道数（Interlocked 维护）。</summary>
+    private long _activeConnections;
+
+    /// <summary>最近一次收到连接的时间（UTC ticks）。</summary>
+    private long _lastActivityTicks;
 
     public LocalProxy(
         IDnsLookup dns,
@@ -70,6 +80,9 @@ public sealed class LocalProxy : IDisposable
 
         _acceptCts = new CancellationTokenSource();
         _ = Task.Run(() => AcceptLoopAsync(_acceptCts.Token));
+
+        // 空闲 60s 后把用过的内存还给系统，避免托盘程序长期占着工作集。
+        _trimTimer = new System.Threading.Timer(MaybeTrim, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
     }
 
     public void Stop()
@@ -85,6 +98,7 @@ public sealed class LocalProxy : IDisposable
             try
             {
                 client = await _listener!.AcceptTcpClientAsync(ct);
+                Interlocked.Exchange(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
             }
             catch (Exception) when (ct.IsCancellationRequested)
             {
@@ -101,11 +115,14 @@ public sealed class LocalProxy : IDisposable
 
     private async Task HandleAsync(TcpClient client, CancellationToken ct)
     {
-        using var owned = client;
-        // 与上游一致：接受侧也缩小内核收发缓冲，降低高并发时的内存占用。
-        client.SendBufferSize = 16 * 1024;
-        client.ReceiveBufferSize = 16 * 1024;
-        var stream = client.GetStream();
+        Interlocked.Increment(ref _activeConnections);
+        try
+        {
+            using var owned = client;
+            // 与上游一致：接受侧也缩小内核收发缓冲，降低高并发时的内存占用。
+            client.SendBufferSize = 16 * 1024;
+            client.ReceiveBufferSize = 16 * 1024;
+            var stream = client.GetStream();
 
         try
         {
@@ -143,9 +160,14 @@ public sealed class LocalProxy : IDisposable
                 await WriteRawAsync(stream, "HTTP/1.1 400 Bad Request\r\n\r\n");
             }
         }
-        catch (Exception)
+            catch (Exception)
+            {
+                // 客户端中途断开属于正常情况，连接对象由 using 释放。
+            }
+        }
+        finally
         {
-            // 客户端中途断开属于正常情况，连接对象由 using 释放。
+            Interlocked.Decrement(ref _activeConnections);
         }
     }
 
@@ -363,8 +385,38 @@ public sealed class LocalProxy : IDisposable
         return host.Length > 0 && int.TryParse(target[(colon + 1)..], out port) && port is > 0 and <= 65535;
     }
 
+    /// <summary>空闲且无活跃隧道时，把 GC 堆与工作集还给系统。</summary>
+    private void MaybeTrim(object? _)
+    {
+        if (Volatile.Read(ref _activeConnections) != 0)
+        {
+            return;
+        }
+
+        long last = Volatile.Read(ref _lastActivityTicks);
+        if (last == 0 || DateTime.UtcNow.Ticks - last < TimeSpan.FromSeconds(60).Ticks)
+        {
+            return;
+        }
+
+        TrimWorkingSet();
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+    private static void TrimWorkingSet()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
+    }
+
     public void Dispose()
     {
+        _trimTimer?.Dispose();
+        _trimTimer = null;
         _acceptCts?.Cancel();
         _listener?.Stop();
         _listener?.Dispose();

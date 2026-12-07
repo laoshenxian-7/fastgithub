@@ -126,7 +126,8 @@ public sealed class DohResolverTests
 
         var ips = await resolver.ResolveAsync("github.com");
 
-        Assert.Equal(["140.82.121.4"], ips);
+        // DoH 答案在前，经典 IP 兜底在后（去重）。
+        Assert.Equal(["140.82.121.4", "140.82.112.4", "140.82.113.4", "140.82.116.4"], ips);
         var request = Assert.Single(handler.Requests);
         Assert.Equal("/resolve", request.RequestUri!.AbsolutePath);
         Assert.Contains("name=github.com", request.RequestUri.Query);
