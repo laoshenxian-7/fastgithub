@@ -150,21 +150,26 @@ public sealed class LocalProxy : IDisposable
 
                 await RelayAsync(stream, host, port, null, null, ct);
             }
-            else if (Uri.TryCreate(parts[1], UriKind.Absolute, out Uri? uri) && uri.Host.Length > 0)
+            else
             {
-                if (string.Equals(uri.AbsolutePath, "/proxy.pac", StringComparison.OrdinalIgnoreCase))
+                Uri? uri = Uri.TryCreate(parts[1], UriKind.Absolute, out Uri? absolute) ? absolute : null;
+                // 浏览器取 PAC 时发的是普通路径形式（GET /proxy.pac），两种形式都要认。
+                string path = uri?.AbsolutePath ?? parts[1];
+                if (path.Equals("/proxy.pac", StringComparison.OrdinalIgnoreCase))
                 {
                     await WritePacAsync(stream);
+                    return;
+                }
+
+                if (uri is null || uri.Host.Length == 0)
+                {
+                    await WriteRawAsync(stream, "HTTP/1.1 400 Bad Request\r\n\r\n");
                     return;
                 }
 
                 int port = uri.Port < 0 ? (uri.Scheme == "https" ? 443 : 80) : uri.Port;
                 string originLine = $"{parts[0]} {uri.PathAndQuery} {parts[2]}";
                 await RelayAsync(stream, uri.Host, port, headers, originLine, ct);
-            }
-            else
-            {
-                await WriteRawAsync(stream, "HTTP/1.1 400 Bad Request\r\n\r\n");
             }
         }
             catch (Exception)

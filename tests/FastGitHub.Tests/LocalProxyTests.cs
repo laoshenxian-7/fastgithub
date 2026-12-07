@@ -175,6 +175,26 @@ public sealed class LocalProxyTests : IAsyncLifetime
         Assert.Contains($"PROXY 127.0.0.1:{proxy.Port}", body);
     }
 
+    /// <summary>浏览器取 PAC 用的是普通路径形式（GET /proxy.pac），必须同样能下发。</summary>
+    [Fact]
+    public async Task Pac_file_served_for_origin_form_request()
+    {
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+        byte[] buffer = new byte[2048];
+        using var linked = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        int read = await stream.ReadAsync(buffer, linked.Token);
+        string body = Encoding.ASCII.GetString(buffer, 0, read);
+
+        Assert.Contains("200 OK", body);
+        Assert.Contains($"PROXY 127.0.0.1:{proxy.Port}", body);
+    }
+
     /// <summary>直连优先：系统 DNS 解析不了（被污染）的域名自动走 DoH 兜底打通。</summary>
     [Fact]
     public async Task Connect_falls_back_to_doh_when_direct_fails()
