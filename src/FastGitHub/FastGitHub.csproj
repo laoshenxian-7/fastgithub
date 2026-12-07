@@ -9,6 +9,9 @@
     <AssemblyName>FastGitHub</AssemblyName>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- 托盘常驻小工具：工作站 GC + 关并发 GC，小堆下内存占用封顶、后台 CPU 更低 -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <ApplicationIcon />
     <Version>0.1.0</Version>
     <Product>FastGitHub</Product>
