@@ -102,6 +102,9 @@ public sealed class LocalProxy : IDisposable
     private async Task HandleAsync(TcpClient client, CancellationToken ct)
     {
         using var owned = client;
+        // 与上游一致：接受侧也缩小内核收发缓冲，降低高并发时的内存占用。
+        client.SendBufferSize = 16 * 1024;
+        client.ReceiveBufferSize = 16 * 1024;
         var stream = client.GetStream();
 
         try
@@ -213,7 +216,7 @@ public sealed class LocalProxy : IDisposable
     /// <summary>单向搬运；对端关闭或长时间无数据即返回。</summary>
     private async Task PumpAsync(Stream source, Stream sink, CancellationToken ct)
     {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(8192);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);
         try
         {
             while (!ct.IsCancellationRequested)
@@ -258,6 +261,9 @@ public sealed class LocalProxy : IDisposable
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 linked.CancelAfter(_connectTimeout);
                 var tcp = new TcpClient();
+                // GitHub 页面资源以小文件为主，16KB 收发缓冲足够；高并发时可省下每连接约 96KB 内核缓冲。
+                tcp.SendBufferSize = 16 * 1024;
+                tcp.ReceiveBufferSize = 16 * 1024;
                 await tcp.ConnectAsync(IPAddress.Parse(ip), port, linked.Token);
                 return tcp;
             }
