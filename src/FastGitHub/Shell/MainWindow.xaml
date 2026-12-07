@@ -84,7 +84,7 @@
         </StackPanel>
 
         <TextBlock Grid.Row="6" Margin="0,10,0,0" Foreground="#8A9099" TextWrapping="Wrap"
-                   Text="加速打开时，系统网络会经过本机 127.0.0.1 上的端口；关闭后系统网络会自动恢复原样。"/>
+                   Text="加速只作用于「用加速浏览器打开」的窗口，其他网页完全不受影响；点上面的按钮即可打开加速浏览器。"/>
 
         <TextBlock Grid.Row="7" x:Name="LastProbeText" Margin="0,8,0,0" Foreground="#8A9099"/>
     </Grid>

@@ -4,16 +4,17 @@ using FastGitHub.Engine;
 
 namespace FastGitHub.Shell;
 
-/// <summary>把代理、系统代理设置和探测串起来，供托盘与主窗口使用。</summary>
+/// <summary>
+/// 加速服务：只在本机起一个代理监听，绝不改系统代理设置——
+/// 加速只作用于「用加速浏览器打开」的会话，其余上网行为完全不受影响。
+/// </summary>
 public sealed class AccelerationService : IDisposable
 {
-    private readonly ProxyConfigurator _configurator;
     private readonly DohResolver _resolver;
     private LocalProxy? _proxy;
 
-    public AccelerationService(ProxyConfigurator configurator)
+    public AccelerationService()
     {
-        _configurator = configurator;
         _resolver = new DohResolver(DohHttpClient.CreateClient);
     }
 
@@ -29,17 +30,24 @@ public sealed class AccelerationService : IDisposable
         var proxy = new LocalProxy(_resolver, preferredPort);
         proxy.Start();
 
-        // 开启前自检：系统配置一旦写错就会让用户全网失联，所以先确认 PAC 真的能下发。
+        // 开启前自检：本机端口必须能正常下发分流脚本，否则宁可不开。
         if (!IsPacServable(proxy.Port))
         {
             proxy.Dispose();
-            throw new InvalidOperationException("本机端口起来了，但分流脚本没能正常下发，已取消开启（网络设置保持原样）。");
+            throw new InvalidOperationException("本机端口起来了，但分流脚本没能正常下发，已取消开启。");
         }
 
         _proxy = proxy;
         Port = proxy.Port;
-        _configurator.Enable(proxy.Port);
         IsAccelerating = true;
+        StateChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void StopAccelerating()
+    {
+        _proxy?.Dispose();
+        _proxy = null;
+        IsAccelerating = false;
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -62,15 +70,6 @@ public sealed class AccelerationService : IDisposable
         {
             return false;
         }
-    }
-
-    public void StopAccelerating()
-    {
-        _configurator.Restore();
-        _proxy?.Dispose();
-        _proxy = null;
-        IsAccelerating = false;
-        StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public async Task<IReadOnlyList<HostProbeResult>> ProbeAsync()

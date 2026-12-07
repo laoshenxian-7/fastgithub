@@ -33,7 +33,7 @@ public partial class App : System.Windows.Application
         }
 
         _parts.Settings = _parts.Store.Load();
-        _parts.Acceleration = new AccelerationService(new ProxyConfigurator(new RegistryProxyStore()));
+        _parts.Acceleration = new AccelerationService();
         _parts.Acceleration.StateChanged += (_, _) => Dispatcher.Invoke(SyncUi);
 
         _parts.Tray = new TrayIcon();
