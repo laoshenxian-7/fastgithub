@@ -88,7 +88,12 @@ public partial class App : System.Windows.Application
     {
         Dispatcher.Invoke(() =>
         {
-            _parts.Window ??= new MainWindow(_parts.Acceleration, _parts.Settings, _parts.Store);
+            // 窗口被关闭后不能再 Show（IsLoaded=false），必须重建。
+            if (_parts.Window is null || !_parts.Window.IsLoaded)
+            {
+                _parts.Window = new MainWindow(_parts.Acceleration, _parts.Settings, _parts.Store);
+            }
+
             _parts.Window.Show();
             _parts.Window.WindowState = WindowState.Normal;
             _parts.Window.Activate();
