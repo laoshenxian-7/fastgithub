@@ -62,13 +62,21 @@ public partial class App : System.Windows.Application
     {
         Dispatcher.Invoke(() =>
         {
-            if (_parts.Acceleration.IsAccelerating)
+            try
             {
-                _parts.Acceleration.StopAccelerating();
+                if (_parts.Acceleration.IsAccelerating)
+                {
+                    _parts.Acceleration.StopAccelerating();
+                }
+                else
+                {
+                    _parts.Acceleration.StartAccelerating(_parts.Settings.Port);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                _parts.Acceleration.StartAccelerating(_parts.Settings.Port);
+                // 开启失败必须保持「未加速」，不能把网络设置留在半开状态。
+                System.Windows.MessageBox.Show($"开启加速没成功：网络设置保持原样。{ex.Message}", "FastGitHub");
             }
 
             SyncUi();

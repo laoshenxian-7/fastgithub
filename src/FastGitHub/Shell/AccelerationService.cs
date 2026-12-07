@@ -1,3 +1,5 @@
+using System;
+using System.Net.Http;
 using FastGitHub.Engine;
 
 namespace FastGitHub.Shell;
@@ -26,11 +28,40 @@ public sealed class AccelerationService : IDisposable
     {
         var proxy = new LocalProxy(_resolver, preferredPort);
         proxy.Start();
+
+        // 开启前自检：系统配置一旦写错就会让用户全网失联，所以先确认 PAC 真的能下发。
+        if (!IsPacServable(proxy.Port))
+        {
+            proxy.Dispose();
+            throw new InvalidOperationException("本机端口起来了，但分流脚本没能正常下发，已取消开启（网络设置保持原样）。");
+        }
+
         _proxy = proxy;
         Port = proxy.Port;
         _configurator.Enable(proxy.Port);
         IsAccelerating = true;
         StateChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>自检：从本机端口取一次分流脚本，必须拿到 200 和脚本内容。</summary>
+    private static bool IsPacServable(int port)
+    {
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            using var response = http.GetAsync($"http://127.0.0.1:{port}/proxy.pac").GetAwaiter().GetResult();
+            if (!response.IsSuccessStatusCode)
+            {
+                return false;
+            }
+
+            string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            return body.Contains("FindProxyForURL");
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     public void StopAccelerating()

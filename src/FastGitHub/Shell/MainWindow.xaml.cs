@@ -61,19 +61,46 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (ToggleSwitch.IsChecked == true)
+        try
         {
-            _acceleration.StartAccelerating(_settings.Port);
-            ToggleSwitch.Content = "关闭加速";
+            if (ToggleSwitch.IsChecked == true)
+            {
+                _acceleration.StartAccelerating(_settings.Port);
+                ToggleSwitch.Content = "关闭加速";
+            }
+            else
+            {
+                _acceleration.StopAccelerating();
+                ToggleSwitch.Content = "开启加速";
+            }
         }
-        else
+        catch (Exception ex)
         {
-            _acceleration.StopAccelerating();
+            // 开启失败必须回退到「未加速」，绝不让网络设置停在半开状态。
+            ToggleSwitch.IsChecked = false;
             ToggleSwitch.Content = "开启加速";
+            StatusText.Text = "未加速";
+            LastProbeText.Text = ex.Message;
+            return;
         }
 
         SyncFromService();
         SaveSettings();
+    }
+
+    private void OpenBrowserButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_acceleration.IsAccelerating)
+        {
+            StatusText.Text = "先开启加速，再用这个按钮打开。";
+            return;
+        }
+
+        string proxy = $"http://127.0.0.1:{_acceleration.Port}/proxy.pac";
+        if (!BrowserLauncher.TryLaunch("https://github.com", proxy))
+        {
+            LastProbeText.Text = "没找到 Edge 或 Chrome，无法用加速浏览器打开。";
+        }
     }
 
     private async void ProbeButton_Click(object sender, RoutedEventArgs e)
