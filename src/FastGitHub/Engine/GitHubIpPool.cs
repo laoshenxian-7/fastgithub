@@ -47,6 +47,15 @@ public sealed class GitHubIpPool
         }
     }
 
+    /// <summary>取上次连通的地址；没有则返回 null。用于跳过 DNS/DoH 直接用已知可用 IP。</summary>
+    public string? GetPreferredIp()
+    {
+        lock (_gate)
+        {
+            return _lastGood;
+        }
+    }
+
     /// <summary>记录一个连通的地址，供后续连接优先复用。</summary>
     public void MarkGood(string ip)
     {

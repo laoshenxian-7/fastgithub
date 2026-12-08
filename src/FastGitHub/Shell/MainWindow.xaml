@@ -3,8 +3,178 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="FastGitHub" Width="460" Height="340"
         WindowStartupLocation="CenterScreen" ResizeMode="NoResize"
-        Background="#F7F8FA">
-    <Grid Margin="20">
+        Background="#F5F7F9"
+        FontFamily="Microsoft YaHei UI, Microsoft YaHei, Segoe UI">
+    <Window.Resources>
+        <!-- 与托盘图标同源的品牌色：绿 #2EA84F / 灰 #969EA8 -->
+        <SolidColorBrush x:Key="Accent" Color="#2EA84F"/>
+        <SolidColorBrush x:Key="AccentDark" Color="#238C40"/>
+        <SolidColorBrush x:Key="Muted" Color="#969EA8"/>
+        <SolidColorBrush x:Key="PrimaryText" Color="#1F2430"/>
+        <SolidColorBrush x:Key="SubText" Color="#5B6270"/>
+        <SolidColorBrush x:Key="HintText" Color="#8A9099"/>
+
+        <!-- 主开关按钮：未加速=绿色渐变实心柔光，已加速=白底绿描边 -->
+        <Style x:Key="PrimaryToggle" TargetType="ToggleButton">
+            <Setter Property="Height" Value="54"/>
+            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd" CornerRadius="12" SnapsToDevicePixels="True"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter x:Name="Content" HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              TextElement.FontSize="{TemplateBinding FontSize}"
+                                              TextElement.FontWeight="{TemplateBinding FontWeight}"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <!-- 未加速态 -->
+                            <Trigger Property="IsChecked" Value="False">
+                                <Setter TargetName="Bd" Property="Background">
+                                    <Setter.Value>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                            <GradientStop Color="#35B85A" Offset="0"/>
+                                            <GradientStop Color="#2EA84F" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Setter.Value>
+                                </Setter>
+                                <Setter TargetName="Bd" Property="Effect">
+                                    <Setter.Value>
+                                        <DropShadowEffect Color="#2EA84F" BlurRadius="14" ShadowDepth="0" Opacity="0.25"/>
+                                    </Setter.Value>
+                                </Setter>
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsChecked" Value="False"/>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background">
+                                    <Setter.Value>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                            <GradientStop Color="#42C165" Offset="0"/>
+                                            <GradientStop Color="#35B85A" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Setter.Value>
+                                </Setter>
+                            </MultiTrigger>
+                            <!-- 已加速态：白底绿描边绿字，柔光消失 -->
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#EEF8F1"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#2EA84F"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.5"/>
+                                <Setter Property="Foreground" Value="#238C40"/>
+                                <Setter TargetName="Bd" Property="Effect" Value="{x:Null}"/>
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsChecked" Value="True"/>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background" Value="#DFF2E5"/>
+                            </MultiTrigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Effect" Value="{x:Null}"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.9"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.7"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 次按钮：白底细描边，hover 转绿 -->
+        <Style x:Key="SecondaryButton" TargetType="Button">
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="Foreground" Value="{StaticResource PrimaryText}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="10" SnapsToDevicePixels="True"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#F2FBF4"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#2EA84F"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#E7F6EB"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="#DDE3EA"/>
+            <Setter Property="BorderThickness" Value="1"/>
+        </Style>
+
+        <!-- 端口输入框 -->
+        <Style x:Key="PortTextBox" TargetType="TextBox">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Padding" Value="6,2"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="BorderBrush" Value="#DDE3EA"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="Bd" CornerRadius="6" Background="White"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                SnapsToDevicePixels="True">
+                            <ScrollViewer x:Name="PART_ContentHost" Focusable="False"
+                                          HorizontalScrollBarVisibility="Hidden"
+                                          VerticalScrollBarVisibility="Hidden"
+                                          Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#2EA84F"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 状态灯：灰→绿绑定开关，开启带柔光 -->
+        <Style x:Key="StatusLamp" TargetType="Ellipse">
+            <Setter Property="Width" Value="10"/>
+            <Setter Property="Height" Value="10"/>
+            <Setter Property="Fill" Value="#969EA8"/>
+            <Setter Property="Margin" Value="0,0,8,0"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsChecked, ElementName=ToggleSwitch}" Value="True">
+                    <Setter Property="Fill" Value="#2EA84F"/>
+                    <Setter Property="Effect">
+                        <Setter.Value>
+                            <DropShadowEffect Color="#2EA84F" BlurRadius="8" ShadowDepth="0" Opacity="0.5"/>
+                        </Setter.Value>
+                    </Setter>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="24,16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -15,31 +185,65 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <TextBlock Grid.Row="0" Text="GitHub 快速访问" FontSize="20" FontWeight="SemiBold"/>
-        <TextBlock Grid.Row="1" x:Name="StatusText" Margin="0,6,0,0" FontSize="14"
-                   Foreground="#5B6270" Text="未加速"/>
+        <!-- 品牌角标 + 标题 -->
+        <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center">
+            <Border Width="22" Height="22" CornerRadius="6" Background="#2EA84F" Margin="0,0,10,0">
+                <Path Data="M4,14 L11,5 L18,14" Stroke="White" StrokeThickness="2"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <TextBlock Text="GitHub 快速访问" FontSize="18" FontWeight="SemiBold"
+                       Foreground="{StaticResource PrimaryText}" VerticalAlignment="Center"/>
+        </StackPanel>
 
-        <ToggleButton Grid.Row="2" x:Name="ToggleSwitch" Margin="0,14,0,14" Height="58"
-                      FontSize="20" FontWeight="Bold" Content="开启加速"
-                      Background="White" Foreground="#1F2430"
+        <!-- 状态灯 + 状态文字 -->
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,8,0,0" VerticalAlignment="Center">
+            <Ellipse Style="{StaticResource StatusLamp}"/>
+            <TextBlock x:Name="StatusText" FontSize="13" Foreground="{StaticResource SubText}"
+                       Text="未加速" VerticalAlignment="Center">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsChecked, ElementName=ToggleSwitch}" Value="True">
+                                <Setter Property="Foreground" Value="#238C40"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
+        </StackPanel>
+
+        <!-- 主操作 -->
+        <ToggleButton Grid.Row="2" x:Name="ToggleSwitch" Margin="0,16,0,0"
+                      Style="{StaticResource PrimaryToggle}" Content="开启加速"
                       Checked="ToggleSwitch_Click" Unchecked="ToggleSwitch_Click"/>
 
-        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,14,0,0">
-            <Button x:Name="OpenGithubButton" Height="40" MinWidth="200"
-                    Content="打开 GitHub" Click="OpenGithubButton_Click"/>
-        </StackPanel>
+        <!-- 次操作 -->
+        <Button Grid.Row="3" x:Name="OpenGithubButton" Margin="0,10,0,0"
+                Style="{StaticResource SecondaryButton}" Content="打开 GitHub"
+                Click="OpenGithubButton_Click"/>
 
-        <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,14,0,0">
-            <TextBlock VerticalAlignment="Center" Text="本机端口" Foreground="#5B6270"/>
-            <TextBox x:Name="PortBox" Width="70" VerticalAlignment="Center" Margin="8,0,0,0"
-                     LostFocus="PortBox_LostFocus"/>
-            <TextBlock Margin="8,0,0,0" VerticalAlignment="Center" Foreground="#8A9099"
-                       Text="（端口被占用时会自动改用下一个）"/>
-        </StackPanel>
+        <!-- 端口设置 -->
+        <Border Grid.Row="4" Margin="0,12,0,0" Background="White"
+                BorderBrush="#E8ECF1" BorderThickness="1" CornerRadius="10" Padding="12,10">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock VerticalAlignment="Center" Text="本机端口" FontSize="13"
+                           Foreground="{StaticResource SubText}"/>
+                <TextBox x:Name="PortBox" Width="70" Margin="10,0,0,0"
+                         Style="{StaticResource PortTextBox}" LostFocus="PortBox_LostFocus"/>
+                <TextBlock Margin="10,0,0,0" VerticalAlignment="Center" FontSize="12"
+                           Foreground="{StaticResource HintText}"
+                           Text="端口被占用时自动改用下一个"/>
+            </StackPanel>
+        </Border>
 
-        <TextBlock Grid.Row="5" Margin="0,10,0,0" Foreground="#8A9099" TextWrapping="Wrap"
-                   Text="加速作用于你的浏览器，其他网站完全不受影响；关闭加速后立即还原。改端口要在下次开启时生效。"/>
+        <!-- 说明 -->
+        <TextBlock Grid.Row="5" Margin="2,10,0,0" FontSize="12" TextWrapping="Wrap"
+                   Foreground="{StaticResource HintText}"
+                   Text="仅加速 GitHub，其他网站不受影响；关闭后立即还原。改端口下次开启生效。"/>
 
-        <TextBlock Grid.Row="6" x:Name="LastProbeText" Margin="0,8,0,0" Foreground="#8A9099"/>
+        <!-- 错误/探测信息 -->
+        <TextBlock Grid.Row="6" x:Name="LastProbeText" Margin="2,4,0,0" FontSize="12"
+                   Foreground="#C0392B" TextWrapping="Wrap"/>
     </Grid>
 </Window>

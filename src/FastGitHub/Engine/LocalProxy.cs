@@ -204,21 +204,33 @@ public sealed class LocalProxy : IDisposable
         string? originRequestLine,
         CancellationToken ct)
     {
-        // 系统 DNS 优先（快），连不通再用 DoH 兑底（绕过污染）。
-        IReadOnlyList<string> ips = Array.Empty<string>();
-        try
-        {
-            ips = await SystemDnsResolveAsync(host, ct);
-        }
-        catch (Exception)
-        {
-            // 系统 DNS 解析失败，用 DoH。
-        }
-
+        bool isMainSite = string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase);
         TcpClient? upstream = null;
         string? connectedIp = null;
 
-        if (ips.Count > 0)
+        // 最快路径：主域名上次连通过的 IP 直接复用（第二个标签页/再次打开秒开），
+        // 跳过系统 DNS + DoH 两轮解析。仅对主站生效——子域名 IP 段不同，不能套用。
+        string? preferred = isMainSite && port == 443 ? _ipPool.GetPreferredIp() : null;
+        if (preferred is not null)
+        {
+            (upstream, connectedIp) = await ConnectUpstreamAsync([preferred], port, ct);
+        }
+
+        // 系统 DNS 优先（快），连不通再用 DoH 兑底（绕过污染）。
+        IReadOnlyList<string> ips = Array.Empty<string>();
+        if (upstream is null)
+        {
+            try
+            {
+                ips = await SystemDnsResolveAsync(host, ct);
+            }
+            catch (Exception)
+            {
+                // 系统 DNS 解析失败，用 DoH。
+            }
+        }
+
+        if (upstream is null && ips.Count > 0)
         {
             (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct);
         }
@@ -237,10 +249,11 @@ public sealed class LocalProxy : IDisposable
             }
         }
 
-        if (upstream is null && port == 443 && _useIpPoolFallback)
+        if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
         {
             // DNS 和 DoH 给出的 IP 都连不通时（常见于 DNS 被污染成唯一不可用地址），
             // 从 GitHub 官方 IP 段候选池里逐个试，找到能连的并记住，供后续复用。
+            // 仅主站用池——子域名（raw. 等）是另一套 IP 段，套主站池会连错服务。
             (upstream, connectedIp) = await ConnectUpstreamAsync(_ipPool.GetCandidates(), port, ct);
         }
 
@@ -250,7 +263,8 @@ public sealed class LocalProxy : IDisposable
             return;
         }
 
-        if (connectedIp is not null)
+        // 只有主站的成功 IP 才记入池，供下次直接复用；子域名 IP 段不同，不污染池。
+        if (connectedIp is not null && isMainSite)
         {
             _ipPool.MarkGood(connectedIp);
         }
