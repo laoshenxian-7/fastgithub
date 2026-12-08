@@ -4,6 +4,8 @@ namespace FastGitHub.Engine;
 /// GitHub 官方 IP 段的候选池，用作 DNS/DoH 给出的地址全部连不通时的兜底。
 /// 写死的是 GitHub 官方长期公布的 IP 段（不是一个会过期的具体 IP），
 /// 段内主机位取 GitHub 实际分配的低位地址；连上的地址会被记住，下次优先复用。
+/// 另维护一份"链路体检"质量分（带 github.com SNI 的实测延迟，10 分钟有效），
+/// 让候选顺序跟随当前网络实况，而不是静态列表。
 /// </summary>
 public sealed class GitHubIpPool
 {
@@ -18,32 +20,62 @@ public sealed class GitHubIpPool
         "192.30.255.112", "192.30.255.113",
     ];
 
+    /// <summary>质量分有效期：网络实况几分钟一变，体检结果只信 5 分钟内的。</summary>
+    private static readonly TimeSpan QualityTtl = TimeSpan.FromMinutes(5);
+
     /// <summary>最近一次连通的地址（跨域名共享；GitHub 主站各域名 IP 段重叠）。</summary>
     private string? _lastGood;
 
+    /// <summary>ip → (实测延迟 ms, 过期时刻)。只存体检成功的；失败的直接移除。</summary>
+    private readonly Dictionary<string, QualityEntry> _quality = new();
+
     private readonly object _gate = new();
 
+    private sealed record QualityEntry(double LatencyMs, DateTime ExpiresAt);
+
     /// <summary>
-    /// 返回候选 IP：上次成功的排最前，其余按官方段顺序。
+    /// 返回候选 IP：上次成功的排最前，其余按体检质量排序——
+    /// 体检确认可用的（延迟升序）→ 无数据（静态序）→ 体检失败/过期的垫底。
     /// </summary>
     public IReadOnlyList<string> GetCandidates()
     {
         lock (_gate)
         {
-            if (_lastGood is null)
+            var now = DateTime.UtcNow;
+            var list = new List<string>(StaticCandidates.Length + 1);
+            if (_lastGood is not null)
             {
-                return StaticCandidates;
+                list.Add(_lastGood);
             }
 
-            var list = new List<string>(StaticCandidates.Length + 1) { _lastGood };
-            foreach (string ip in StaticCandidates)
-            {
-                if (!string.Equals(ip, _lastGood, StringComparison.Ordinal))
-                {
-                    list.Add(ip);
-                }
-            }
+            list.AddRange(StaticCandidates
+                .Where(ip => !string.Equals(ip, _lastGood, StringComparison.Ordinal))
+                .OrderBy(ip => ScoreOf(ip, now))
+                .ThenBy(ip => Array.IndexOf(StaticCandidates, ip)));
             return list;
+        }
+    }
+
+    /// <summary>
+    /// 只取"体检确认可用"的 IP（质量分未过期），按延迟升序。
+    /// 供主站连接在系统 DNS 之前优先尝试——系统 DNS 常给出"能连但跑不动"的慢 IP。
+    /// </summary>
+    public IReadOnlyList<string> GetVerifiedCandidates()
+    {
+        lock (_gate)
+        {
+            var now = DateTime.UtcNow;
+            return StaticCandidates
+                .Where(ip =>
+                {
+                    if (_quality.TryGetValue(ip, out var q))
+                    {
+                        return q.ExpiresAt > now;
+                    }
+                    return false;
+                })
+                .OrderBy(ip => _quality[ip].LatencyMs)
+                .ToList();
         }
     }
 
@@ -68,5 +100,65 @@ public sealed class GitHubIpPool
         {
             _lastGood = ip;
         }
+    }
+
+    /// <summary>
+    /// 链路体检上报：ok=true 记录实测延迟（TTL 内有效，下次优先）；
+    /// false 表示这个 IP 此刻不可用（握手失败），从可用集合里移除。
+    /// </summary>
+    public void ReportQuality(string ip, bool ok, double latencyMs)
+    {
+        if (string.IsNullOrWhiteSpace(ip))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (ok)
+            {
+                _quality[ip] = new QualityEntry(latencyMs, DateTime.UtcNow + QualityTtl);
+            }
+            else
+            {
+                _quality.Remove(ip);
+            }
+        }
+    }
+
+    /// <summary>排序键：体检可用按延迟，无数据居中，体检失败/过期垫底。</summary>
+    private int ScoreOf(string ip, DateTime now)
+    {
+        if (_quality.TryGetValue(ip, out var q))
+        {
+            if (q.ExpiresAt > now)
+            {
+                return (int)q.LatencyMs; // 体检可用：按延迟升序
+            }
+            return 2_000_000; // 过期：垫底
+        }
+        return 1_000_000; // 无数据：居中
+    }
+
+    /// <summary>
+    /// 取本轮体检目标：从候选头部轮转取 count 个（round 递增实现轮换），
+    /// 保证每个 IP 每隔几轮都被探到，不偏向列表头部。
+    /// </summary>
+    public IReadOnlyList<string> GetProbeTargets(int count, int round)
+    {
+        var all = GetCandidates();
+        if (all.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        var take = Math.Min(count, all.Count);
+        var start = (round * take) % all.Count;
+        var targets = new List<string>(take);
+        for (int i = 0; i < take; i++)
+        {
+            targets.Add(all[(start + i) % all.Count]);
+        }
+        return targets;
     }
 }

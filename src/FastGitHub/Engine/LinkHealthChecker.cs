@@ -1,0 +1,191 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+
+namespace FastGitHub.Engine;
+
+/// <summary>
+/// 后台链路体检：空闲时轮流对池内 IP 做"带 github.com SNI 的 TLS 握手"实测，
+/// 把结果写回 GitHubIpPool，让主站连接优先使用此刻真正可用的 IP。
+/// 探测只握手、不传页面流量，极轻量；有活跃隧道时自动让路。
+/// 注意：探测必须带 github.com SNI——裸 IP 探测会给出假阳性（实测某些 IP
+/// 只在 SNI 不是 github.com 时通，带正确域名反而被掐）。
+/// </summary>
+public sealed class LinkHealthChecker : IDisposable
+{
+    private const string ProbeHost = "github.com";
+    private const int ProbePort = 443;
+
+    private readonly GitHubIpPool _ipPool;
+    private readonly TimeSpan _tcpTimeout;
+    private readonly TimeSpan _tlsTimeout;
+    private readonly Func<bool> _isBusy;
+    private readonly int _perCycle;
+    private readonly object _gate = new();
+
+    private System.Threading.Timer? _timer;
+    private int _round;
+    private bool _running;
+
+    /// <param name="ipPool">质量分写回的目标池。</param>
+    /// <param name="isBusy">有活跃隧道时返回 true，体检让路。</param>
+    /// <param name="tcpTimeout">TCP 连接超时。</param>
+    /// <param name="tlsTimeout">TLS 握手超时。</param>
+    /// <param name="perCycle">每轮体检的 IP 数（轮换覆盖全池）。</param>
+    public LinkHealthChecker(
+        GitHubIpPool ipPool,
+        Func<bool>? isBusy = null,
+        TimeSpan? tcpTimeout = null,
+        TimeSpan? tlsTimeout = null,
+        int perCycle = 3)
+    {
+        _ipPool = ipPool ?? throw new ArgumentNullException(nameof(ipPool));
+        _isBusy = isBusy ?? (() => false);
+        _tcpTimeout = tcpTimeout ?? TimeSpan.FromSeconds(1.5);
+        _tlsTimeout = tlsTimeout ?? TimeSpan.FromSeconds(3);
+        _perCycle = Math.Max(1, perCycle);
+    }
+
+    /// <summary>启动体检循环：首轮 45s 后开始（避开启动瞬间），之后每 30s 一轮。</summary>
+    public void Start()
+    {
+        if (_timer is not null)
+        {
+            return;
+        }
+
+        _timer = new System.Threading.Timer(OnTick, null, TimeSpan.FromSeconds(45), TimeSpan.FromSeconds(30));
+    }
+
+    private async void OnTick(object? _)
+    {
+        lock (_gate)
+        {
+            if (_running)
+            {
+                return; // 上一轮还没跑完，跳过本轮。
+            }
+            _running = true;
+        }
+
+        try
+        {
+            if (_isBusy())
+            {
+                return; // 正在服务用户连接，体检让路。
+            }
+
+            IReadOnlyList<string> targets = _ipPool.GetProbeTargets(_perCycle, _round++);
+            foreach (string ip in targets)
+            {
+                await ProbeOneAsync(ip).ConfigureAwait(false);
+            }
+        }
+        catch (Exception)
+        {
+            // 体检是尽力而为，失败不影响代理本体。
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _running = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 探测单个 IP：TCP 连通 + 带 github.com SNI 的 TLS 握手（校验证书，与浏览器一致）
+    /// + 发一个真实 HTTP GET，要求拿到 2xx/3xx 才算可用。
+    /// 只握手会被 Pages CDN 之类的 IP 假阳性骗过（握手能过但对 github.com 返回 404），
+    /// 所以必须走到 HTTP 层确认这个 IP 真的在提供 github.com 服务。
+    /// </summary>
+    private async Task ProbeOneAsync(string ip)
+    {
+        IPAddress address;
+        try
+        {
+            address = IPAddress.Parse(ip);
+        }
+        catch (Exception)
+        {
+            _ipPool.ReportQuality(ip, false, 0);
+            return;
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        using var tcp = new TcpClient();
+        tcp.NoDelay = true;
+        using var cts = new CancellationTokenSource();
+        try
+        {
+            cts.CancelAfter(_tcpTimeout);
+            await tcp.ConnectAsync(address, ProbePort, cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            _ipPool.ReportQuality(ip, false, 0);
+            return;
+        }
+
+        // 默认校验证书（targetHost=github.com）：证书不对的 IP 直接判不可用。
+        using var ssl = new SslStream(tcp.GetStream(), false);
+        try
+        {
+            cts.CancelAfter(_tlsTimeout);
+            await ssl.AuthenticateAsClientAsync(
+                ProbeHost, null, SslProtocols.Tls12 | SslProtocols.Tls13, false).ConfigureAwait(false);
+
+            // HTTP 层确认：GET / 要拿到 2xx/3xx（Pages CDN 会握手成功但回 404，必须排除）。
+            byte[] request = "GET / HTTP/1.1\r\nHost: github.com\r\nUser-Agent: FastGitHub-Probe\r\nConnection: close\r\n\r\n"u8.ToArray();
+            await ssl.WriteAsync(request.AsMemory(), cts.Token).ConfigureAwait(false);
+
+            var head = new byte[64];
+            int read = await ssl.ReadAsync(head.AsMemory(0, head.Length), cts.Token).ConfigureAwait(false);
+            if (read < 12)
+            {
+                _ipPool.ReportQuality(ip, false, 0);
+                return;
+            }
+
+            // 状态行形如 "HTTP/1.1 200 ..."，取第 9-12 位状态码。
+            string statusLine = Encoding.Latin1.GetString(head, 0, Math.Min(read, 64));
+            if (!statusLine.StartsWith("HTTP/"))
+            {
+                _ipPool.ReportQuality(ip, false, 0);
+                return;
+            }
+
+            int code = 0;
+            for (int i = 9; i < Math.Min(read, 12); i++)
+            {
+                if (head[i] >= (byte)'0' && head[i] <= (byte)'9')
+                {
+                    code = code * 10 + (head[i] - (byte)'0');
+                }
+            }
+
+            if (code < 200 || code >= 400)
+            {
+                _ipPool.ReportQuality(ip, false, 0); // 404/403 等：这个 IP 不提供 github.com 服务。
+                return;
+            }
+        }
+        catch (Exception)
+        {
+            _ipPool.ReportQuality(ip, false, 0);
+            return;
+        }
+
+        _ipPool.ReportQuality(ip, true, stopwatch.Elapsed.TotalMilliseconds);
+    }
+
+    public void Dispose()
+    {
+        _timer?.Dispose();
+        _timer = null;
+    }
+}

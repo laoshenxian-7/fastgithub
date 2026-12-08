@@ -37,6 +37,9 @@ public sealed class LocalProxy : IDisposable
 
     private readonly bool _useIpPoolFallback;
 
+    /// <summary>后台链路体检器（仅池兜底启用时创建）：空闲时实测池内 IP，写回质量分。</summary>
+    private LinkHealthChecker? _healthChecker;
+
     public LocalProxy(
         IDnsLookup dns,
         int preferredPort = 18080,
@@ -87,6 +90,16 @@ public sealed class LocalProxy : IDisposable
 
         _acceptCts = new CancellationTokenSource();
         _ = Task.Run(() => AcceptLoopAsync(_acceptCts.Token));
+
+        // 后台链路体检：空闲时实测池内 IP 的可用性（带 github.com SNI），
+        // 结果写回 IP 池，让主站连接优先用此刻真正可用的 IP。
+        if (_useIpPoolFallback)
+        {
+            _healthChecker = new LinkHealthChecker(
+                _ipPool,
+                isBusy: () => Volatile.Read(ref _activeConnections) != 0);
+            _healthChecker.Start();
+        }
 
         // 空闲 60s 后把用过的内存还给系统，避免托盘程序长期占着工作集。
         _trimTimer = new System.Threading.Timer(MaybeTrim, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
@@ -214,6 +227,18 @@ public sealed class LocalProxy : IDisposable
         if (preferred is not null)
         {
             (upstream, connectedIp) = await ConnectUpstreamAsync([preferred], port, ct);
+        }
+
+        // 体检确认可用的池 IP 优先于系统 DNS：系统 DNS 常给出"能连但跑不动"的慢 IP
+        // （TCP/TLS 都通、首字节也快，但大页面传不动），而池里带 github.com SNI
+        // 实测可用的 IP 才是此刻的真主力。仅主站生效——子域名 IP 段不同。
+        if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
+        {
+            IReadOnlyList<string> verified = _ipPool.GetVerifiedCandidates();
+            if (verified.Count > 0)
+            {
+                (upstream, connectedIp) = await ConnectUpstreamAsync(verified, port, ct);
+            }
         }
 
         // 系统 DNS 优先（快），连不通再用 DoH 兑底（绕过污染）。
@@ -612,6 +637,8 @@ function FindProxyForURL(url, host) {
 
     public void Dispose()
     {
+        _healthChecker?.Dispose();
+        _healthChecker = null;
         _trimTimer?.Dispose();
         _trimTimer = null;
         _acceptCts?.Cancel();
