@@ -37,9 +37,9 @@ public static class DohEndpoints
 {
     public static readonly IReadOnlyList<DohEndpoint> BuiltIn =
     [
-        // AliDNS 排第一：国内实测仅此端点稳定，避免先耗在不通端点上拖慢首次解析。
+        // 仅保留 AliDNS：国内实测稳定。Cloudflare DoH（1.1.1.1/dns-query）在国内大部分地区
+        // 被墙或严重丢包，作为兜底只会白等超时才切到 IP 池，已移除。
         new DohEndpoint("AliDNS", "dns.alidns.com", ["223.5.5.5", "223.6.6.6"], DohTransport.ResolveGet),
-        new DohEndpoint("Cloudflare", "cloudflare-dns.com", ["1.1.1.1", "1.0.0.1"], DohTransport.DnsJsonPost),
     ];
 }
 

@@ -114,7 +114,7 @@ public sealed class DohResolverTests
         var ex = await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("raw.githubusercontent.com"));
 
         Assert.Contains("raw.githubusercontent.com", ex.Message);
-        Assert.Contains("Cloudflare", ex.Message);
+        Assert.Contains("AliDNS", ex.Message);
     }
 
     [Fact]
