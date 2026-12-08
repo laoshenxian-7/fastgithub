@@ -52,13 +52,6 @@ public sealed class DohResolver : IDnsLookup, IDisposable
 
     /// <summary>
     /// GitHub 官方经典 IPv4 段：实测本机 AliDNS 给 github.com 的答案（20.6.7.17）不可达，
-    /// 而这些经典 IP 可达。DoH 答案连不通时由代理按序兜底尝试，仅对本程序加速的 GitHub 域名生效。
-    /// </summary>
-    private static readonly Dictionary<string, IReadOnlyList<string>> GitHubFallbackIps = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["github.com"] = ["140.82.112.4", "140.82.113.4", "140.82.116.4"],
-    };
-
     private readonly Func<DohTarget, HttpClient> _clientFactory;
     private readonly List<DohEndpoint> _endpoints; // 可变顺序，锁内读写。
     private readonly TimeSpan _failureCooldown;
@@ -93,7 +86,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
             {
                 if (hit.ExpiresUtc > DateTime.UtcNow)
                 {
-                    return WithGitHubFallbacks(name, hit.Ips);
+                    return hit.Ips;
                 }
 
                 _cache.Remove(name); // 过期即清，避免浏览器加载大量域名时缓存无限增长
@@ -126,7 +119,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                     {
                         Cache(name, ips, ttlSeconds);
                         MoveToFront(endpoint.Name);
-                        return WithGitHubFallbacks(name, ips);
+                        return ips;
                     }
 
                     failures.Add($"{endpoint.Name}/{target.Target} 没有返回 A 记录");
@@ -265,27 +258,6 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         }
 
         return (ips, minTtl);
-    }
-
-    /// <summary>给 GitHub 域名附上经典 IP 兜底（去重），其余域名原样返回。</summary>
-    private static IReadOnlyList<string> WithGitHubFallbacks(string host, IReadOnlyList<string> ips)
-    {
-        if (!GitHubFallbackIps.TryGetValue(host, out var fallbacks))
-        {
-            return ips;
-        }
-
-        var result = new List<string>(ips);
-        var seen = new HashSet<string>(ips, StringComparer.OrdinalIgnoreCase);
-        foreach (string ip in fallbacks)
-        {
-            if (seen.Add(ip))
-            {
-                result.Add(ip);
-            }
-        }
-
-        return result;
     }
 
     private void Cache(string name, IReadOnlyList<string> ips, int ttlSeconds)

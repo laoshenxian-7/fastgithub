@@ -44,7 +44,7 @@ public sealed class LocalProxy : IDisposable
         _dns = dns ?? throw new ArgumentNullException(nameof(dns));
         _preferredPort = preferredPort;
         _maxPortAttempts = maxPortAttempts;
-        _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(2);
+        _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(1);
         _idleTimeout = idleTimeout ?? TimeSpan.FromSeconds(60);
     }
 
