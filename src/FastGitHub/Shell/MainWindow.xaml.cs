@@ -23,10 +23,10 @@ public partial class MainWindow : Window
 
         InitializeComponent();
 
-        // 设置窗口图标（任务栏显示）
+        // 设置窗口图标（任务栏显示）——保存为 .ico 格式，和托盘图标一致
         var icon = TrayIcon.CreateIcon(Color.FromArgb(46, 168, 79));
         using var ms = new MemoryStream();
-        icon.ToBitmap().Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+        icon.Save(ms);
         ms.Position = 0;
         Icon = System.Windows.Media.Imaging.BitmapFrame.Create(ms);
         icon.Dispose();
