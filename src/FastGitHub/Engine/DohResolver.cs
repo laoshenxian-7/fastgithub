@@ -47,7 +47,7 @@ public static class DohEndpoints
 /// <summary>用 DNS over HTTPS 取域名的真实 IPv4 地址，带进程内缓存与端点失败冷却。</summary>
 public sealed class DohResolver : IDnsLookup, IDisposable
 {
-    private const int MinCacheSeconds = 30;
+    private const int MinCacheSeconds = 120;
     private const int MaxCacheSeconds = 3600;
 
     /// <summary>

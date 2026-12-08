@@ -44,7 +44,7 @@ public sealed class LocalProxy : IDisposable
         _dns = dns ?? throw new ArgumentNullException(nameof(dns));
         _preferredPort = preferredPort;
         _maxPortAttempts = maxPortAttempts;
-        _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(4);
+        _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(2);
         _idleTimeout = idleTimeout ?? TimeSpan.FromSeconds(60);
     }
 
@@ -201,37 +201,29 @@ public sealed class LocalProxy : IDisposable
         string? originRequestLine,
         CancellationToken ct)
     {
-        IReadOnlyList<string> ips;
+        // 系统 DNS 优先（快），连不通再用 DoH 兑底（绕过污染）。
+        IReadOnlyList<string> ips = Array.Empty<string>();
         try
         {
-            ips = await _dns.ResolveAsync(host, ct);
+            ips = await SystemDnsResolveAsync(host, ct);
         }
         catch (Exception)
         {
-            // DoH 全部失败时回退系统 DNS：宁可试可能被污染的地址，也比直接 502 好。
-            try
-            {
-                ips = await SystemDnsFallbackAsync(host, ct);
-            }
-            catch (Exception)
-            {
-                await WriteRawAsync(clientStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                return;
-            }
+            // 系统 DNS 解析失败，用 DoH。
         }
 
-        TcpClient? upstream = await ConnectUpstreamAsync(ips, port, ct);
+        TcpClient? upstream = ips.Count > 0 ? await ConnectUpstreamAsync(ips, port, ct) : null;
         if (upstream is null)
         {
-            // DoH 返回的 IP 全部连不通时，最后用系统 DNS 兑底试一次。
+            // 系统 DNS 的 IP 全部连不通或解析失败，用 DoH 取真实地址再试。
             try
             {
-                var sysIps = await SystemDnsFallbackAsync(host, ct);
-                upstream = await ConnectUpstreamAsync(sysIps, port, ct);
+                ips = await _dns.ResolveAsync(host, ct);
+                upstream = await ConnectUpstreamAsync(ips, port, ct);
             }
             catch (Exception)
             {
-                // 系统 DNS 也失败，放弃。
+                // DoH 也失败，放弃。
             }
         }
 
@@ -514,11 +506,28 @@ function FindProxyForURL(url, host) {
         await stream.FlushAsync();
     }
 
-    /// <summary>DoH 失败时用系统 DNS 兑底解析（可能被污染，但总比 502 好）。</summary>
-    private static async Task<IReadOnlyList<string>> SystemDnsFallbackAsync(string host, CancellationToken ct)
+    /// <summary>系统 DNS 解析（快路径优先），只取有效的公网 IPv4。</summary>
+    private static async Task<IReadOnlyList<string>> SystemDnsResolveAsync(string host, CancellationToken ct)
     {
         IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct);
-        return addresses.Select(a => a.ToString()).ToList();
+        var valid = new List<string>();
+        foreach (var a in addresses)
+        {
+            if (a.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                continue; // 跳过 IPv6。
+            }
+
+            string ip = a.ToString();
+            if (ip == "0.0.0.0" || ip == "255.255.255.255")
+            {
+                continue; // 被污染返回的无效地址。
+            }
+
+            valid.Add(ip);
+        }
+
+        return valid;
     }
 
     private static bool TryParseHostPort(string target, out string host, out int port)

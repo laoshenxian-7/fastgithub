@@ -80,7 +80,7 @@ public sealed class LocalProxyTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Connect_answers_502_when_dns_fails()
+    public async Task Connect_answers_504_when_all_dns_fails()
     {
         using var proxy = new LocalProxy(new FailingDns(), preferredPort: 0, connectTimeout: TimeSpan.FromSeconds(2));
         proxy.Start();
@@ -90,7 +90,7 @@ public sealed class LocalProxyTests : IAsyncLifetime
         await stream.WriteAsync(Encoding.ASCII.GetBytes("CONNECT raw.githubusercontent.com:443 HTTP/1.1\r\nHost: x\r\n\r\n"));
 
         string head = await ReadResponseHeadAsync(client);
-        Assert.Contains("502", head);
+        Assert.Contains("504", head);
     }
 
     [Fact]
