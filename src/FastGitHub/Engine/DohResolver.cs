@@ -32,7 +32,7 @@ public sealed class DohResolveException : Exception
     }
 }
 
-/// <summary>内置端点清单（按顺序尝试）。</summary>
+/// <summary>内置端点清单（初始顺序；运行中按结果自适应重排：成功前移、失败后移）。</summary>
 public static class DohEndpoints
 {
     public static readonly IReadOnlyList<DohEndpoint> BuiltIn =
@@ -60,8 +60,9 @@ public sealed class DohResolver : IDnsLookup, IDisposable
     };
 
     private readonly Func<DohTarget, HttpClient> _clientFactory;
-    private readonly IReadOnlyList<DohEndpoint> _endpoints;
+    private readonly List<DohEndpoint> _endpoints; // 可变顺序，锁内读写。
     private readonly TimeSpan _failureCooldown;
+    private const int MaxCacheEntries = 512;
     private readonly Dictionary<string, (IReadOnlyList<string> Ips, DateTime ExpiresUtc)> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _failedUntilUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
@@ -72,7 +73,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         TimeSpan? failureCooldown = null)
     {
         _clientFactory = clientFactory ?? throw new ArgumentNullException(nameof(clientFactory));
-        _endpoints = endpoints ?? DohEndpoints.BuiltIn;
+        _endpoints = new List<DohEndpoint>(endpoints ?? DohEndpoints.BuiltIn);
         _failureCooldown = failureCooldown ?? TimeSpan.FromMinutes(5);
     }
 
@@ -99,7 +100,13 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         }
 
         var failures = new List<string>();
-        foreach (var endpoint in _endpoints)
+        IReadOnlyList<DohEndpoint> order;
+        lock (_gate)
+        {
+            order = [.. _endpoints];
+        }
+
+        foreach (var endpoint in order)
         {
             if (IsFailed(endpoint.Name))
             {
@@ -117,6 +124,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                     if (ips.Count > 0)
                     {
                         Cache(name, ips, ttlSeconds);
+                        MoveToFront(endpoint.Name);
                         return WithGitHubFallbacks(name, ips);
                     }
 
@@ -136,10 +144,41 @@ public sealed class DohResolver : IDnsLookup, IDisposable
             if (allTargetsFailed)
             {
                 MarkFailed(endpoint.Name);
+                MoveToBack(endpoint.Name);
             }
         }
 
         throw new DohResolveException(name, string.Join("；", failures));
+    }
+
+    /// <summary>成功的端点前移、全失败的端点后移——下次解析优先试最近好使的。</summary>
+    private void MoveToFront(string name)
+    {
+        lock (_gate)
+        {
+            Move(name, toFront: true);
+        }
+    }
+
+    private void MoveToBack(string name)
+    {
+        lock (_gate)
+        {
+            Move(name, toFront: false);
+        }
+    }
+
+    private void Move(string name, bool toFront)
+    {
+        int index = _endpoints.FindIndex(e => e.Name == name);
+        if (index < 0)
+        {
+            return;
+        }
+
+        DohEndpoint endpoint = _endpoints[index];
+        _endpoints.RemoveAt(index);
+        _endpoints.Insert(toFront ? 0 : _endpoints.Count, endpoint);
     }
 
     private static IEnumerable<DohTarget> Targets(DohEndpoint endpoint)
@@ -237,6 +276,12 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         int seconds = Math.Clamp(ttlSeconds == 0 ? MinCacheSeconds : ttlSeconds, MinCacheSeconds, MaxCacheSeconds);
         lock (_gate)
         {
+            // 封顶：仍满就整表清（宁可重查，不无限驻留）。
+            if (_cache.Count >= MaxCacheEntries)
+            {
+                _cache.Clear();
+            }
+
             _cache[name] = (ips, DateTime.UtcNow.AddSeconds(seconds));
         }
     }

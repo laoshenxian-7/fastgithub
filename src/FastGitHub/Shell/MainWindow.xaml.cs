@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Windows;
 using FastGitHub.Config;
 using FastGitHub.Engine;
@@ -88,18 +89,25 @@ public partial class MainWindow : Window
         SaveSettings();
     }
 
-    private void OpenBrowserButton_Click(object sender, RoutedEventArgs e)
+    private void OpenGithubButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!_acceleration.IsAccelerating)
+        if (_acceleration.IsAccelerating)
         {
-            StatusText.Text = "先开启加速，再用这个按钮打开。";
-            return;
+            StatusText.Text = $"加速中（本机端口 {_acceleration.Port}），浏览器与 git 的 GitHub 流量已自动加速。";
+        }
+        else
+        {
+            StatusText.Text = "未加速：先点上面开启加速，再打开 GitHub 会快很多。";
         }
 
-        string proxy = $"http://127.0.0.1:{_acceleration.Port}/proxy.pac";
-        if (!BrowserLauncher.TryLaunch("https://github.com", proxy))
+        try
         {
-            LastProbeText.Text = "没找到 Edge 或 Chrome，无法用加速浏览器打开。";
+            // 默认浏览器打开；开启加速时系统代理 PAC 会把 GitHub 流量自动引到本地代理。
+            Process.Start(new ProcessStartInfo("https://github.com") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"没打开浏览器：{ex.Message}";
         }
     }
 
@@ -135,9 +143,13 @@ public partial class MainWindow : Window
 
     private void SaveSettings()
     {
-        if (int.TryParse(PortBox.Text, out int port))
+        if (int.TryParse(PortBox.Text, out int port) && port is > 0 and <= 65535)
         {
             _settings.Port = port;
+        }
+        else
+        {
+            LastProbeText.Text = "端口需是 1~65535 之间的数字，这次没保存。";
         }
 
         _settings.RememberLastState = RememberCheck.IsChecked == true;

@@ -1,3 +1,4 @@
+using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -12,12 +13,19 @@ public sealed class TrayIcon : IDisposable
     private readonly NotifyIcon _notify;
     private readonly ToolStripMenuItem _enableItem;
     private readonly ToolStripMenuItem _disableItem;
+    private readonly Icon _onIcon;
+    private readonly Icon _offIcon;
 
     public TrayIcon()
     {
+        // 两种状态的图标只各建一次：Icon.FromHandle 不拥有 HICON，
+        // 每次 Update 重画会泄漏句柄（Win11 托盘常驻进程尤其要防）。
+        _onIcon = CreateIcon(OnColor);
+        _offIcon = CreateIcon(OffColor);
+
         _notify = new NotifyIcon
         {
-            Icon = CreateIcon(OffColor),
+            Icon = _offIcon,
             Text = "FastGitHub",
             Visible = true,
         };
@@ -33,6 +41,9 @@ public sealed class TrayIcon : IDisposable
         var settingsItem = new ToolStripMenuItem("设置");
         settingsItem.Click += (_, _) => ShowWindowRequested?.Invoke();
 
+        var copyGitItem = new ToolStripMenuItem("复制 git 代理命令");
+        copyGitItem.Click += (_, _) => CopyGitCommandsRequested?.Invoke();
+
         var exitItem = new ToolStripMenuItem("退出");
         exitItem.Click += (_, _) => ExitRequested?.Invoke();
 
@@ -45,6 +56,7 @@ public sealed class TrayIcon : IDisposable
                 new ToolStripSeparator(),
                 statusItem,
                 settingsItem,
+                copyGitItem,
                 new ToolStripSeparator(),
                 exitItem,
             },
@@ -59,12 +71,12 @@ public sealed class TrayIcon : IDisposable
 
     public event Action? ExitRequested;
 
+    /// <summary>把「不接管 git 时手动配置」的两行命令复制到剪贴板。</summary>
+    public event Action? CopyGitCommandsRequested;
+
     public void Update(bool accelerating)
     {
-        Color color = accelerating ? OnColor : OffColor;
-        var icon = CreateIcon(color);
-        _notify.Icon?.Dispose();
-        _notify.Icon = icon;
+        _notify.Icon = accelerating ? _onIcon : _offIcon;
         _notify.Text = accelerating ? "FastGitHub（已加速）" : "FastGitHub";
         _enableItem.Enabled = !accelerating;
         _disableItem.Enabled = accelerating;
@@ -74,7 +86,8 @@ public sealed class TrayIcon : IDisposable
     {
         _notify.Visible = false;
         _notify.ContextMenuStrip?.Dispose();
-        _notify.Icon?.Dispose();
+        _onIcon.Dispose();
+        _offIcon.Dispose();
         _notify.Dispose();
     }
 

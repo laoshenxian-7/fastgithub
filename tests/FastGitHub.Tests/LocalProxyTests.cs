@@ -172,7 +172,8 @@ public sealed class LocalProxyTests : IAsyncLifetime
         string body = Encoding.ASCII.GetString(buffer, 0, read);
 
         Assert.Contains("200 OK", body);
-        Assert.Contains($"PROXY 127.0.0.1:{proxy.Port}", body);
+        // 带 DIRECT 兜底：代理挂掉时浏览器还能直连，不会整个 GitHub 失联。
+        Assert.Contains($"PROXY 127.0.0.1:{proxy.Port}; DIRECT", body);
     }
 
     /// <summary>浏览器取 PAC 用的是普通路径形式（GET /proxy.pac），必须同样能下发。</summary>
@@ -195,16 +196,82 @@ public sealed class LocalProxyTests : IAsyncLifetime
         Assert.Contains($"PROXY 127.0.0.1:{proxy.Port}", body);
     }
 
-    /// <summary>直连优先：系统 DNS 解析不了（被污染）的域名自动走 DoH 兜底打通。</summary>
+    /// <summary>每连接独立的请求头缓冲：并发多个连接互不串包（回归：共享 1 字节缓冲的竞争）。</summary>
     [Fact]
-    public async Task Connect_falls_back_to_doh_when_direct_fails()
+    public async Task Concurrent_requests_get_isolated_heads()
+    {
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0);
+        proxy.Start();
+
+        int connections = 16;
+        var tasks = new List<Task<string>>(connections);
+        for (int i = 0; i < connections; i++)
+        {
+            int index = i;
+            tasks.Add(Task.Run(async () =>
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                NetworkStream stream = client.GetStream();
+                // 每个连接带自己的长请求头，确保缓冲内容不同。
+                string marker = $"X-Marker-{index}-".PadRight(400, '=');
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                    $"GET http://127.0.0.1/proxy.pac HTTP/1.1\r\nHost: x\r\n{marker}\r\n\r\n"));
+                byte[] buffer = new byte[4096];
+                using var linked = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                int read = await stream.ReadAsync(buffer, linked.Token);
+                return Encoding.ASCII.GetString(buffer, 0, read);
+            }));
+        }
+
+        string[] responses = await Task.WhenAll(tasks);
+        foreach (string response in responses)
+        {
+            Assert.Contains("200 OK", response);
+            Assert.Contains("FindProxyForURL", response);
+        }
+    }
+
+    /// <summary>请求头超过 32KB 直接断开（防无界堆增长）。</summary>
+    [Fact]
+    public async Task Oversized_request_head_is_dropped()
+    {
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+
+        string bigHeader = new string('a', 40 * 1024);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            $"GET http://127.0.0.1/proxy.pac HTTP/1.1\r\nHost: x\r\nX-Big: {bigHeader}\r\n\r\n"));
+
+        byte[] buffer = new byte[4096];
+        string response;
+        try
+        {
+            int read = await stream.ReadAsync(buffer);
+            response = Encoding.ASCII.GetString(buffer, 0, read);
+        }
+        catch (IOException)
+        {
+            response = string.Empty; // 极端情况下服务端直接 RST，也算拒绝。
+        }
+
+        Assert.Contains("431", response); // 超 32KB 的请求头被拒。
+    }
+
+    /// <summary>CONNECT 一律用注入的 DNS（DoH）取真实地址，不做系统 DNS 直连探测</summary>
+    [Fact]
+    public async Task Connect_resolves_through_dns_lookup_only()
     {
         using var target = _target!;
         int targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
         TcpClient? serverClient = null;
         _ = Task.Run(async () => { serverClient = await target.AcceptTcpClientAsync(); });
 
-        // host 用一个系统 DNS 解析不了的域名：直连探测失败 → 注入的 DoH 答案兜底。
+        // host 用系统 DNS 解析不了（被污染）的域名：CONNECT 不碰系统 DNS，
+        // 一律用注入的 DNS（DoH）取真实地址再打通。
         using var proxy = new LocalProxy(new FixedDns(_targetIp!), preferredPort: 0, connectTimeout: TimeSpan.FromSeconds(4));
         proxy.Start();
         using var client = new TcpClient();

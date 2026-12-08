@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -11,17 +10,19 @@ using System.Threading;
 namespace FastGitHub.Engine;
 
 /// <summary>
-/// 只监听 127.0.0.1 的本地代理：CONNECT 时先用 DoH 取真实地址，再与该地址建立 TCP 并双向透传字节，
+/// 只监听 127.0.0.1 的本地代理：PAC 分流保证进来的只有 GitHub 域名，
+/// CONNECT 一律用 DoH 取真实地址（失败再试经典 IP 兜底），然后与该地址建立 TCP 双向透传，
 /// TLS 握手与密钥全程原样通过，程序不解密、不注入证书。
 /// </summary>
 public sealed class LocalProxy : IDisposable
 {
+    private const int MaxHeadBytes = 32 * 1024;
+
     private readonly IDnsLookup _dns;
     private readonly int _preferredPort;
     private readonly int _maxPortAttempts;
     private readonly TimeSpan _connectTimeout;
     private readonly TimeSpan _idleTimeout;
-    private readonly byte[] _oneByte = [0];
 
     private TcpListener? _listener;
     private CancellationTokenSource? _acceptCts;
@@ -123,20 +124,24 @@ public sealed class LocalProxy : IDisposable
             // 与上游一致：接受侧也缩小内核收发缓冲，降低高并发时的内存占用。
             client.SendBufferSize = 16 * 1024;
             client.ReceiveBufferSize = 16 * 1024;
-            var stream = client.GetStream();
+            var head = new HeadReader(client.GetStream(), _idleTimeout, ct);
+            using var _head = head;
 
-        try
-        {
-            var (requestLine, headers) = await ReadRequestHeadAsync(stream, ct);
+            var (requestLine, headers, headTooLarge) = await head.ReadRequestHeadAsync();
             if (requestLine is null)
             {
+                if (headTooLarge)
+                {
+                    await WriteRawAsync(owned.GetStream(), "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                }
+
                 return;
             }
 
             string[] parts = requestLine.Split(' ');
             if (parts.Length < 3)
             {
-                await WriteRawAsync(stream, "HTTP/1.1 400 Bad Request\r\n\r\n");
+                await WriteRawAsync(owned.GetStream(), "HTTP/1.1 400 Bad Request\r\n\r\n");
                 return;
             }
 
@@ -144,11 +149,11 @@ public sealed class LocalProxy : IDisposable
             {
                 if (!TryParseHostPort(parts[1], out string host, out int port))
                 {
-                    await WriteRawAsync(stream, "HTTP/1.1 400 Bad Request\r\n\r\n");
+                    await WriteRawAsync(owned.GetStream(), "HTTP/1.1 400 Bad Request\r\n\r\n");
                     return;
                 }
 
-                await RelayAsync(stream, host, port, null, null, ct);
+                await RelayAsync(owned.GetStream(), host, port, null, null, ct);
             }
             else
             {
@@ -157,25 +162,24 @@ public sealed class LocalProxy : IDisposable
                 string path = uri?.AbsolutePath ?? parts[1];
                 if (path.Equals("/proxy.pac", StringComparison.OrdinalIgnoreCase))
                 {
-                    await WritePacAsync(stream);
+                    await WritePacAsync(owned.GetStream());
                     return;
                 }
 
                 if (uri is null || uri.Host.Length == 0)
                 {
-                    await WriteRawAsync(stream, "HTTP/1.1 400 Bad Request\r\n\r\n");
+                    await WriteRawAsync(owned.GetStream(), "HTTP/1.1 400 Bad Request\r\n\r\n");
                     return;
                 }
 
-                int port = uri.Port < 0 ? (uri.Scheme == "https" ? 443 : 80) : uri.Port;
+                int plainPort = uri.Port < 0 ? (uri.Scheme == "https" ? 443 : 80) : uri.Port;
                 string originLine = $"{parts[0]} {uri.PathAndQuery} {parts[2]}";
-                await RelayAsync(stream, uri.Host, port, headers, originLine, ct);
+                await RelayAsync(owned.GetStream(), uri.Host, plainPort, headers, originLine, ct);
             }
         }
-            catch (Exception)
-            {
-                // 客户端中途断开属于正常情况，连接对象由 using 释放。
-            }
+        catch (Exception)
+        {
+            // 客户端中途断开属于正常情况，连接对象由 using 释放。
         }
         finally
         {
@@ -186,7 +190,8 @@ public sealed class LocalProxy : IDisposable
     /// <summary>
     /// 解析目标地址并打通隧道。headers 为 null 表示 CONNECT（只需回 200），
     /// 否则是普通 HTTP 请求（需要把绝对地址改成原址形式再转发）。
-    /// 每个域名先记路径：直连可达就直连（保持原速），直连失败（被污染）才走 DoH 兜底。
+    /// PAC 分流进来的都是 GitHub 域名，所以一律 DoH 取真实地址，不做"直连探测"
+    ///（污染可能返回可达但错误的 IP，探测"打不通"才切 DoH 会缓存住错误答案）。
     /// </summary>
     private async Task RelayAsync(
         NetworkStream clientStream,
@@ -196,36 +201,22 @@ public sealed class LocalProxy : IDisposable
         string? originRequestLine,
         CancellationToken ct)
     {
-        var (useDoH, directClient, resolvedIps) = await DecidePathAsync(host, port, ct);
-
-        TcpClient? upstream;
-        if (useDoH)
+        IReadOnlyList<string> ips;
+        try
         {
-            IReadOnlyList<string> ips = resolvedIps ?? await ResolveForRelay(host, clientStream, ct);
-            if (ips is null)
-            {
-                return;
-            }
-
-            upstream = await ConnectUpstreamAsync(ips, port, ct);
-            if (upstream is null)
-            {
-                await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
-                return;
-            }
+            ips = await _dns.ResolveAsync(host, ct);
         }
-        else if (directClient is not null)
+        catch (Exception)
         {
-            upstream = directClient;
+            await WriteRawAsync(clientStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            return;
         }
-        else
+
+        TcpClient? upstream = await ConnectUpstreamAsync(ips, port, ct);
+        if (upstream is null)
         {
-            upstream = await ConnectDirectUpstreamAsync(host, port, ct);
-            if (upstream is null)
-            {
-                await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
-                return;
-            }
+            await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
+            return;
         }
 
         using var _ = upstream;
@@ -262,89 +253,141 @@ public sealed class LocalProxy : IDisposable
         await Task.WhenAll(toUpstream, toClient);
     }
 
-    /// <summary>每个域名的访问路径记忆：直连可达走直连（保持原速），直连失败才走 DoH；5 分钟刷新一次。</summary>
-    private static readonly TimeSpan HostPathTtl = TimeSpan.FromMinutes(5);
-
-    private readonly ConcurrentDictionary<string, (bool UseDoH, DateTime ExpiresUtc)> _hostPath = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>决定这个域名走直连还是 DoH 兜底；首次访问时先探测直连（超时 1.5s，不干等）。</summary>
-    private async Task<(bool UseDoH, TcpClient? DirectClient, IReadOnlyList<string>? ResolvedIps)> DecidePathAsync(string host, int port, CancellationToken ct)
+    /// <summary>
+    /// 每连接一份的请求头读取器：块状读（不再逐字节），缓冲复用，
+    /// 总头大小超过 32KB 直接 431 断开（防无界堆增长）。
+    /// </summary>
+    private sealed class HeadReader : System.IDisposable
     {
-        if (_hostPath.TryGetValue(host, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+        private readonly NetworkStream _stream;
+        private readonly TimeSpan _idleTimeout;
+        private readonly CancellationToken _ct;
+        private readonly byte[] _buffer;
+
+        private int _length;
+        private int _consumed;
+        private int _lineStart;
+        private readonly List<string> _headers = new();
+        private bool _headTooLarge;
+
+        public HeadReader(NetworkStream stream, TimeSpan idleTimeout, CancellationToken ct)
         {
-            return (cached.UseDoH, null, null);
+            _stream = stream;
+            _idleTimeout = idleTimeout;
+            _ct = ct;
+            _buffer = ArrayPool<byte>.Shared.Rent(MaxHeadBytes);
         }
 
-        TcpClient? probe = await TryConnectDirectAsync(host, port, ct);
-        if (probe is not null)
+        /// <summary>把租借的缓冲还给池（连接结束即调）。</summary>
+        public void Dispose()
         {
-            _hostPath[host] = (false, DateTime.UtcNow.Add(HostPathTtl));
-            return (false, probe, null);
+            ArrayPool<byte>.Shared.Return(_buffer);
         }
 
-        _hostPath[host] = (true, DateTime.UtcNow.Add(HostPathTtl));
-        return (true, null, null);
-    }
+        public async Task<(string? RequestLine, List<string> Headers, bool HeadTooLarge)> ReadRequestHeadAsync()
+        {
+            string? first = await ReadLineAsync();
+            if (string.IsNullOrEmpty(first))
+            {
+                return (null, [], _headTooLarge);
+            }
 
-    /// <summary>竞速没拿到 DoH 答案时的兜底解析；失败回 502 并返回 null。</summary>
-    private async Task<IReadOnlyList<string>?> ResolveForRelay(string host, NetworkStream clientStream, CancellationToken ct)
-    {
-        try
-        {
-            return await _dns.ResolveAsync(host, ct);
-        }
-        catch (Exception)
-        {
-            await WriteRawAsync(clientStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
-            return null;
-        }
-    }
+            while (true)
+            {
+                if (_headTooLarge)
+                {
+                    return (null, [], true);
+                }
 
-    /// <summary>用系统 DNS 直连目标；成功返回已建立的连接，失败返回 null。</summary>
-    private async Task<TcpClient?> TryConnectDirectAsync(string host, int port, CancellationToken ct)
-    {
-        IPAddress[] addresses;
-        try
-        {
-            addresses = await Dns.GetHostAddressesAsync(host, ct);
-        }
-        catch (Exception)
-        {
-            return null;
+                string? line = await ReadLineAsync();
+                if (line is null)
+                {
+                    return (null, [], _headTooLarge); // 客户端断开/空闲超时/头超限。
+                }
+
+                if (line.Length == 0)
+                {
+                    break;
+                }
+
+                _headers.Add(line);
+            }
+
+            return (first, _headers, false);
         }
 
-        foreach (IPAddress address in addresses)
+        private async Task<string?> ReadLineAsync()
         {
+            _lineStart = _consumed;
+            while (true)
+            {
+                int found = -1;
+                for (int i = _lineStart; i < _length; i++)
+                {
+                    if (_buffer[i] == (byte)'\n')
+                    {
+                        found = i;
+                        break;
+                    }
+                }
+
+                if (found >= 0)
+                {
+                    int end = _buffer[found - 1] == (byte)'\r' ? found - 1 : found;
+                    string line = Encoding.Latin1.GetString(_buffer, _lineStart, end - _lineStart);
+                    _consumed = found + 1;
+                    return line;
+                }
+
+                // 这行还没读完，再收一块。
+                if (_length >= _buffer.Length)
+                {
+                    _headTooLarge = true;
+                    return null;
+                }
+
+                if (!await EnsureBufferCapacityAsync())
+                {
+                    return null; // 空闲超时或客户端断开。
+                }
+            }
+        }
+
+        private async Task<bool> EnsureBufferCapacityAsync()
+        {
+            // 把已消费完的前缀挪到 0，腾出空间；挪不动说明一行就超缓冲，交给上限判断。
+            int freeable = _consumed;
+            int needed = _buffer.Length - _length;
+            if (freeable >= needed)
+            {
+                Buffer.BlockCopy(_buffer, _consumed, _buffer, 0, _length - _consumed);
+                _length -= _consumed;
+                _lineStart -= _consumed;
+                _consumed = 0;
+            }
+
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(_ct);
+            idle.CancelAfter(_idleTimeout);
             try
             {
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                linked.CancelAfter(TimeSpan.FromSeconds(1.5));
-                var tcp = NewTcpClient();
-                await tcp.ConnectAsync(address, port, linked.Token);
-                return tcp;
+                int read = await _stream.ReadAsync(_buffer.AsMemory(_length), idle.Token);
+                if (read <= 0)
+                {
+                    return false;
+                }
+
+                _length += read;
+                return true;
             }
-            catch (Exception)
+            catch (OperationCanceledException) when (_ct.IsCancellationRequested)
             {
-                // 这个地址连不上，试下一个。
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                return false; // 空闲超时。
             }
         }
-
-        return null;
-    }
-
-    /// <summary>缓存判定为直连可用后，每次请求重新直连（探测连接不能复用）。</summary>
-    private async Task<TcpClient?> ConnectDirectUpstreamAsync(string host, int port, CancellationToken ct)
-    {
-        return await TryConnectDirectAsync(host, port, ct);
-    }
-
-    private static TcpClient NewTcpClient()
-    {
-        var tcp = new TcpClient();
-        // GitHub 页面资源以小文件为主，16KB 收发缓冲足够；高并发时可省下每连接约 96KB 内核缓冲。
-        tcp.SendBufferSize = 16 * 1024;
-        tcp.ReceiveBufferSize = 16 * 1024;
-        return tcp;
     }
 
     /// <summary>单向搬运；对端关闭或长时间无数据即返回。</summary>
@@ -362,13 +405,9 @@ public sealed class LocalProxy : IDisposable
                 {
                     read = await source.ReadAsync(buffer.AsMemory(), idle.Token);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    return;
-                }
                 catch (OperationCanceledException)
                 {
-                    return; // 空闲超时
+                    return; // 空闲超时、被取消或对端关闭。
                 }
 
                 if (read <= 0)
@@ -390,12 +429,22 @@ public sealed class LocalProxy : IDisposable
     {
         foreach (string ip in ips)
         {
+            IPAddress? address;
+            try
+            {
+                address = IPAddress.Parse(ip);
+            }
+            catch (Exception)
+            {
+                continue; // DoH 偶发返回脏数据（如带域名字符串），跳过这一个。
+            }
+
             try
             {
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 linked.CancelAfter(_connectTimeout);
                 var tcp = NewTcpClient();
-                await tcp.ConnectAsync(IPAddress.Parse(ip), port, linked.Token);
+                await tcp.ConnectAsync(address, port, linked.Token);
                 return tcp;
             }
             catch (Exception)
@@ -407,86 +456,33 @@ public sealed class LocalProxy : IDisposable
         return null;
     }
 
-    private async Task<(string? RequestLine, List<string> Headers)> ReadRequestHeadAsync(
-        NetworkStream stream, CancellationToken ct)
+    private static TcpClient NewTcpClient()
     {
-        string? first = await ReadLineAsync(stream, ct);
-        if (string.IsNullOrEmpty(first))
-        {
-            return (null, []);
-        }
-
-        var headers = new List<string>();
-        while (true)
-        {
-            string? line = await ReadLineAsync(stream, ct);
-            if (line is null)
-            {
-                return (null, []);
-            }
-
-            if (line.Length == 0)
-            {
-                break;
-            }
-
-            headers.Add(line);
-        }
-
-        return (first, headers);
+        var tcp = new TcpClient();
+        // GitHub 页面资源以小文件为主，16KB 收发缓冲足够；高并发时可省下每连接约 96KB 内核缓冲。
+        tcp.SendBufferSize = 16 * 1024;
+        tcp.ReceiveBufferSize = 16 * 1024;
+        return tcp;
     }
 
-    private async Task<string?> ReadLineAsync(NetworkStream stream, CancellationToken ct)
-    {
-        var builder = new StringBuilder(128);
-        while (true)
-        {
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linked.CancelAfter(_idleTimeout);
-            int read;
-            try
-            {
-                read = await stream.ReadAsync(_oneByte.AsMemory(), linked.Token);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                return null;
-            }
-
-            if (read == 0)
-            {
-                return null;
-            }
-
-            if (_oneByte[0] == '\n')
-            {
-                string line = builder.ToString();
-                return line.EndsWith("\r") ? line[..^1] : line;
-            }
-
-            builder.Append((char)_oneByte[0]);
-        }
-    }
-
-    /// <summary>系统代理用 PAC 分流：GitHub 相关域名走本程序加速，其余流量直连（不增加本程序负担）。</summary>
+    /// <summary>系统代理用 PAC 分流：GitHub 相关域名走本程序加速（带 DIRECT 兜底），其余流量直连。</summary>
     private async Task WritePacAsync(NetworkStream stream)
     {
-        string js = $$"""
+        string pac = $$"""
 function FindProxyForURL(url, host) {
   if (host == "github.com" || shExpMatch(host, "*.github.com") || shExpMatch(host, "*.githubusercontent.com")) {
-    return "PROXY 127.0.0.1:{{Port}}";
+    return "PROXY 127.0.0.1:{{Port}}; DIRECT";
   }
   return "DIRECT";
 }
 """;
-        byte[] bytes = Encoding.ASCII.GetBytes(
-            $"HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {js.Length}\r\nConnection: close\r\n\r\n{js}");
-        await stream.WriteAsync(bytes.AsMemory());
-        await stream.FlushAsync();
+        string response =
+            "HTTP/1.1 200 OK\r\n" +
+            $"Content-Type: application/x-ns-proxy-autoconfig\r\n" +
+            $"Content-Length: {pac.Length}\r\n" +
+            "Connection: close\r\n\r\n" +
+            pac;
+        await WriteRawAsync(stream, response);
     }
 
     private static async Task WriteRawAsync(NetworkStream stream, string text)

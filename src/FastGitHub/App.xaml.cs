@@ -36,10 +36,19 @@ public partial class App : System.Windows.Application
         _parts.Acceleration = new AccelerationService();
         _parts.Acceleration.StateChanged += (_, _) => Dispatcher.Invoke(SyncUi);
 
+        // 崩溃兜底第三层：上次没走干净（active.json 残留）就把系统代理与 git 还原回去。
+        _parts.Acceleration.RecoverIfStale();
+
+        // 崩溃兜底第一层：未处理异常先还原网络设置再退，绝不把 PAC 指向死端口。
+        DispatcherUnhandledException += (_, e) => { _parts.Acceleration.RestoreSystemState(); e.Handled = true; Shutdown(); };
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => _parts.Acceleration.RestoreSystemState();
+        TaskScheduler.UnobservedTaskException += (_, e) => e.SetObserved();
+
         _parts.Tray = new TrayIcon();
         _parts.Tray.ToggleRequested += ToggleAcceleration;
         _parts.Tray.ShowWindowRequested += ShowMainWindow;
         _parts.Tray.ExitRequested += ExitApplication;
+        _parts.Tray.CopyGitCommandsRequested += CopyGitCommands;
 
         SyncUi();
 
@@ -75,12 +84,24 @@ public partial class App : System.Windows.Application
             }
             catch (Exception ex)
             {
-                // 开启失败必须保持「未加速」，不能把网络设置留在半开状态。
-                System.Windows.MessageBox.Show($"开启加速没成功：网络设置保持原样。{ex.Message}", "FastGitHub");
+                // 开启失败必须保持「未加速」，服务内部已回滚全部设置。
+                System.Windows.MessageBox.Show($"开启加速没成功：{ex.Message}", "FastGitHub");
             }
 
             SyncUi();
             SaveSettings();
+        });
+    }
+
+    private void CopyGitCommands()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            int port = _parts.Acceleration.IsAccelerating ? _parts.Acceleration.Port : _parts.Settings.Port;
+            string commands =
+                $"git config --global http.proxy http://127.0.0.1:{port}\n" +
+                $"git config --global https.proxy http://127.0.0.1:{port}";
+            System.Windows.Clipboard.SetText(commands);
         });
     }
 
