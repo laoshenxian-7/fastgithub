@@ -126,6 +126,8 @@ public sealed class AccelerationService : IDisposable
             // 持久化还原载荷后再动注册表：进程中途崩了，下次启动也能还原。
             SystemProxyState original = _proxyStore.Read();
             _activeStateFile.Write(port, original);
+
+            _systemProxy.Enable(port);
         }
         catch (Exception)
         {
