@@ -223,6 +223,20 @@ public sealed class LocalProxy : IDisposable
         TcpClient? upstream = await ConnectUpstreamAsync(ips, port, ct);
         if (upstream is null)
         {
+            // DoH 返回的 IP 全部连不通时，最后用系统 DNS 兑底试一次。
+            try
+            {
+                var sysIps = await SystemDnsFallbackAsync(host, ct);
+                upstream = await ConnectUpstreamAsync(sysIps, port, ct);
+            }
+            catch (Exception)
+            {
+                // 系统 DNS 也失败，放弃。
+            }
+        }
+
+        if (upstream is null)
+        {
             await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
             return;
         }

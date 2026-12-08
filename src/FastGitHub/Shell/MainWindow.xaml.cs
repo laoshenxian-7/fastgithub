@@ -115,7 +115,7 @@ public partial class MainWindow : Window
     {
         if (_acceleration.IsAccelerating)
         {
-            StatusText.Text = $"加速中（本机端口 {_acceleration.Port}），浏览器与 git 的 GitHub 流量已自动加速。";
+            StatusText.Text = $"加速中（端口 {_acceleration.Port}），GitHub 流量已自动加速。";
         }
         else
         {
