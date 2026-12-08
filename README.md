@@ -1,44 +1,71 @@
 # FastGitHub
 
-Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（重点解决 `raw.githubusercontent.com` 等域名 DNS 污染、无法解析的问题）。
+Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（重点解决国内 DNS 污染、IP 被墙、链路慢的问题）。
 
 ## 它是怎么工作的
 
-程序在本机 `127.0.0.1` 上开一个回环代理端口，并把它写进**当前用户**的自动代理脚本（HKCU 注册表 `AutoConfigUrl`，即“使用自动代理脚本”，无需管理员；手动代理 `ProxyServer` 一个字不动）：
+程序在本机 `127.0.0.1` 上开一个回环代理端口，并把它写进**当前用户**的自动代理脚本（HKCU 注册表 `AutoConfigUrl`，无需管理员权限；手动代理 `ProxyServer` 一个字不动）：
 
-1. 开启加速：本地端口监听 + 写自动代理 PAC 分流脚本 + 接管 git 全局代理（git 子进程无窗口运行，不闪烁）。
-   写之前先自检分流脚本能正常下发，并把完整还原载荷落盘（`active.json`）——即使进程中途崩了，下次启动也能自动还原。
-2. PAC 分流：**只有 GitHub 相关域名**（github.com、*.github.com、*.githubusercontent.com）进本地代理，
-   其余所有流量一律 DIRECT——其他网站、其他程序全程零影响。
-3. 本地代理对进来的 CONNECT 一律用加密 DNS（DoH）取真实地址再直连官方边缘，
-   失败再试 GitHub 经典 IP 兜底；TLS 握手与内容全程原样透传，不解密、不注入证书。
-   浏览器、git clone/push 等读系统代理的程序全部受益，**不绑定任何浏览器**。
-4. 关闭加速或退出：还原 `AutoConfigUrl` 为原值 + 还原 git 配置（判归属，别人设的不碰），端口关闭。
-   PAC 取不到时浏览器自动回退 DIRECT，不会全挂。
+1. **开启加速**：本地端口监听 + 写自动代理 PAC 分流脚本。写之前先把完整还原载荷落盘（`active.json`）——即使进程中途崩了，下次启动也能自动还原。
+2. **PAC 分流**：只有 GitHub 相关域名（`github.com`、`*.github.com`、`*.githubusercontent.com`）进本地代理，其余所有流量一律 DIRECT——其他网站、其他程序全程零影响。
+3. **本地代理**：对进来的 CONNECT 做 DNS 解析 + 连接 + 双向透传，TLS 握手与内容全程原样通过，不解密、不注入证书。浏览器、git clone/push 等读系统代理的程序全部受益，**不绑定任何浏览器**。
+4. **关闭加速或退出**：还原 `AutoConfigUrl` 为原值，端口关闭。PAC 取不到时浏览器自动回退 DIRECT，不会全挂。
+
+## 加速链路（主站 github.com:443）
+
+连接顺序经过多轮实战优化，当前为：
+
+```
+上次成功的 IP（秒开复用）
+  → 体检确认可用的池 IP（带 github.com SNI 实测，5 分钟有效）
+  → 系统 DNS
+  → DoH（AliDNS 主 + Cloudflare 兜底，1.5s 超时快速跳过）
+  → GitHub 官方 IP 段池兜底
+```
+
+**后台链路体检**（`LinkHealthChecker`）：程序空闲时每 30 秒轮流对池内 IP 做三重探测——TCP 连通 → 带 `github.com` SNI 的 TLS 握手（校验证书）→ 发一个 HTTP GET 要 2xx/3xx。三关全过才标记可用，5 分钟内有效。有活跃连接时自动让路。
+
+这个机制解决的核心问题：系统 DNS 常给出"能连但跑不动"的假可用 IP（TCP/TLS/首字节全正常，但 540KB 页面传十几秒，浏览器体感就是打不开）。体检确认可用的 IP 才会被优先使用。
 
 ## 使用方法
 
-1. 双击 `FastGitHub.exe` 运行（无需安装 .NET，自包含单文件）。
+1. 双击 `FastGitHub.exe` 运行。
 2. 在任务栏托盘找到图标，右键选择「开启加速」。
-3. 打开 GitHub 网页、`git clone` 等操作会自动走加速通道；托盘「复制 git 代理命令」可拿到手动配置 git 的命令。
-4. 打开主窗口（右键托盘「查看状态」）：「打开 GitHub」按钮、中部表格「检测连通性」、底部改端口。
+3. 打开 GitHub 网页、`git clone` 等操作自动走加速通道。
+4. 打开主窗口（右键托盘「设置」）：「打开 GitHub」按钮、端口修改、连通性检测。
 5. 退出前右键托盘选「退出」（会还原所有设置）。
+
+## 发布版本（两版并存）
+
+| 目录 | 大小 | 适用场景 |
+|---|---|---|
+| `publish/FastGitHub.exe` | ~154 MB | **self-contained 单文件**：.NET 运行时 + WPF 原生 DLL 全嵌 exe。拷到任何 Win11 x64 双击就跑，**无需安装任何东西**。适合分发给没装 .NET 的机器。 |
+| `publish-v2/FastGitHub.exe` | ~154 MB | 同上，但代码最新（含链路体检）。**日常推荐用这个**。 |
+| `publish-fdd/FastGitHub.exe` | ~239 KB | **框架依赖版**：不嵌运行时，体积缩 680 倍。但目标机器**必须已装 .NET 8 桌面运行时**，否则报 "You must install .NET"。适合内网统一装了 .NET 的机器。 |
+
+> 154 MB 里 99.8% 是 .NET 运行时本身，程序代码只有几百 KB。关 ReadyToRun、砍全球化数据等变体实测均无体积变化——self-contained 的下限就是这么大。
 
 ## 关键约束
 
-- 默认端口 `18080`，被占用时自动改用下一个可用端口（最多尝试 20 个）。端口可在主窗口底部修改，下次开启生效。
+- 默认端口 `18080`，被占用时自动改用下一个可用端口（最多尝试 20 个）。端口可在主窗口底部修改。
 - 程序只监听 `127.0.0.1`，不会监听任何对外地址。
-- 系统代理与 git 配置的每次改动都精确备份、按"判归属"还原；PAC 里带 `DIRECT` 兜底，程序挂掉时浏览器还能直连。
-- 不修改 hosts 文件、不碰系统级设置（HKCU 除外）、不改防火墙、不注入证书。
-- 设置文件位于 `%AppData%\FastGitHub\`：`settings.json`（端口、记住开关状态）、`active.json`（半开状态标记，正常退出即删）。
+- 网络封锁是分钟级变化的：同一 IP 一小时内可能从 1.2 秒变成全超时。体检 TTL 设 5 分钟，跟得上变化速度。
+- 探测必须带 `github.com` SNI：裸 IP 探测会假阳性（某些 IP 只在 SNI 不是 github.com 时通）。只测握手会被 Pages CDN 假阳性骗过（握手能过但返回 404）。
 
-## 已知限制
+## 开发
 
-- 极少数不识别 PAC 的老旧程序在加速开启期间可能上不了网（它们把 PAC 地址当普通代理）；关闭加速立即恢复。
-- 公共 DoH 端点全部不可用时，加速通道会提示 502/504，直连行为不变。
-- 不做开机自启、自动更新、多语言、主题切换。
+```bash
+# 编译 + 测试
+/d/workPrograms/dotnet/dotnet.exe build FastGitHub.sln -c Release --nologo
+/d/workPrograms/dotnet/dotnet.exe test tests/FastGitHub.Tests/FastGitHub.Tests.csproj -c Release --nologo
 
-## 不做什么
+# 打包 self-contained 单文件（日常用）
+rm -rf src/FastGitHub/bin src/FastGitHub/obj publish-v2
+/d/workPrograms/dotnet/dotnet.exe publish src/FastGitHub/FastGitHub.csproj -c Release -r win-x64 -o publish-v2 -p:PublishSingleFile=true --nologo
 
-- 不做 MITM / 不解密流量 / 不注入证书。
-- 不改 hosts、不要求管理员权限。
+# 打包框架依赖版（目标机器已有 .NET 时用）
+rm -rf src/FastGitHub/bin src/FastGitHub/obj publish-fdd
+/d/workPrograms/dotnet/dotnet.exe publish src/FastGitHub/FastGitHub.csproj -c Release -r win-x64 -o publish-fdd -p:PublishSingleFile=true --self-contained false --nologo
+```
+
+> Git Bash 里 `/p:` 会被转成路径，必须用 `-p:`。
