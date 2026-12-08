@@ -507,7 +507,7 @@ function FindProxyForURL(url, host) {
         return host.Length > 0 && int.TryParse(target[(colon + 1)..], out port) && port is > 0 and <= 65535;
     }
 
-    /// <summary>空闲且无活跃隧道时，把 GC 堆与工作集还给系统。</summary>
+    /// <summary>空闲且无活跃隧道时，把工作集还给系统。</summary>
     private void MaybeTrim(object? _)
     {
         if (Volatile.Read(ref _activeConnections) != 0)
@@ -529,9 +529,8 @@ function FindProxyForURL(url, host) {
 
     private static void TrimWorkingSet()
     {
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
+        // 不做 GC.Collect：本工具关了并发 GC（封顶工作集），全量 GC 是 stop-the-world，
+        // 会把 UI 线程也冻住。只把工作集还给 OS，让系统按需要回页面。
         SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
     }
 

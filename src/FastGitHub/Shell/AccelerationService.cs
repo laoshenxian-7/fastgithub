@@ -19,6 +19,9 @@ public sealed class AccelerationService : IDisposable
     private readonly ProxyConfigurator _systemProxy;
     private LocalProxy? _proxy;
 
+    /// <summary>开/关操作互斥：连点不会双开端口、双写注册表。</summary>
+    private int _opInProgress;
+
     public AccelerationService(
         ISystemProxyStore? proxyStore = null,
         IGitRunner? git = null,
@@ -55,6 +58,64 @@ public sealed class AccelerationService : IDisposable
     }
 
     public void StartAccelerating(int preferredPort)
+    {
+        StartAcceleratingCore(preferredPort);
+    }
+
+    /// <summary>后台跑整条开启流水线（git 进程、系统代理刷新都可能秒级），调用方 UI 线程不阻塞。</summary>
+    public Task StartAcceleratingAsync(int preferredPort)
+    {
+        return Task.Run(() =>
+        {
+            if (Interlocked.Exchange(ref _opInProgress, 1) == 1)
+            {
+                return; // 上一次开关还没跑完，直接忽略。
+            }
+
+            try
+            {
+                StartAcceleratingCore(preferredPort);
+            }
+            catch (Exception)
+            {
+                IsAccelerating = false;
+                Port = 0;
+                throw;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _opInProgress, 0);
+            }
+        });
+    }
+
+    public void StopAccelerating()
+    {
+        StopAcceleratingCore();
+    }
+
+    /// <summary>后台跑关闭流水线（git 还原 + 系统代理刷新）。</summary>
+    public Task StopAcceleratingAsync()
+    {
+        return Task.Run(() =>
+        {
+            if (Interlocked.Exchange(ref _opInProgress, 1) == 1)
+            {
+                return;
+            }
+
+            try
+            {
+                StopAcceleratingCore();
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _opInProgress, 0);
+            }
+        });
+    }
+
+    private void StartAcceleratingCore(int preferredPort)
     {
         var proxy = new LocalProxy(_resolver, preferredPort);
         proxy.Start();
@@ -93,7 +154,7 @@ public sealed class AccelerationService : IDisposable
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    public void StopAccelerating()
+    private void StopAcceleratingCore()
     {
         if (!IsAccelerating)
         {

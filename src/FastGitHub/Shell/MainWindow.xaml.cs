@@ -62,31 +62,55 @@ public partial class MainWindow : Window
             return;
         }
 
-        try
-        {
-            if (ToggleSwitch.IsChecked == true)
-            {
-                _acceleration.StartAccelerating(_settings.Port);
-                ToggleSwitch.Content = "关闭加速";
-            }
-            else
-            {
-                _acceleration.StopAccelerating();
-                ToggleSwitch.Content = "开启加速";
-            }
-        }
-        catch (Exception ex)
-        {
-            // 开启失败必须回退到「未加速」，绝不让网络设置停在半开状态。
-            ToggleSwitch.IsChecked = false;
-            ToggleSwitch.Content = "开启加速";
-            StatusText.Text = "未加速";
-            LastProbeText.Text = ex.Message;
-            return;
-        }
+        bool turningOn = ToggleSwitch.IsChecked == true;
+        int port = _settings.Port;
 
-        SyncFromService();
-        SaveSettings();
+        // 开关流水线放线程池（git 进程、系统代理刷新都可能秒级），点完立刻有响应。
+        ToggleSwitch.Content = turningOn ? "正在开启…" : "正在关闭…";
+        _ = Task.Run(async () =>
+        {
+            Exception? error = null;
+            try
+            {
+                if (turningOn)
+                {
+                    await _acceleration.StartAcceleratingAsync(port);
+                }
+                else
+                {
+                    await _acceleration.StopAcceleratingAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex; // 服务内部已回滚，不会把设置留在半开状态。
+            }
+
+            System.Windows.Application.Current.Dispatcher.Invoke(() =>
+            {
+                _syncing = true;
+                try
+                {
+                    if (error is not null)
+                    {
+                        ToggleSwitch.IsChecked = false;
+                        ToggleSwitch.Content = "开启加速";
+                        StatusText.Text = "未加速";
+                        LastProbeText.Text = error.Message;
+                    }
+                    else
+                    {
+                        SyncFromService();
+                    }
+
+                    SaveSettings();
+                }
+                finally
+                {
+                    _syncing = false;
+                }
+            });
+        });
     }
 
     private void OpenGithubButton_Click(object sender, RoutedEventArgs e)

@@ -36,8 +36,8 @@ public partial class App : System.Windows.Application
         _parts.Acceleration = new AccelerationService();
         _parts.Acceleration.StateChanged += (_, _) => Dispatcher.Invoke(SyncUi);
 
-        // 崩溃兜底第三层：上次没走干净（active.json 残留）就把系统代理与 git 还原回去。
-        _parts.Acceleration.RecoverIfStale();
+        // 崩溃兜底第三层：上次没走干净（active.json 残留）就把系统代理与 git 还原回去（后台，不卡启动）。
+        _ = Task.Run(() => _parts.Acceleration.RecoverIfStale());
 
         // 崩溃兜底第一层：未处理异常先还原网络设置再退，绝不把 PAC 指向死端口。
         DispatcherUnhandledException += (_, e) => { _parts.Acceleration.RestoreSystemState(); e.Handled = true; Shutdown(); };
@@ -54,42 +54,56 @@ public partial class App : System.Windows.Application
 
         if (_parts.Settings.RememberLastState && _parts.Settings.LastEnabled)
         {
-            try
+            // 后台开启，别卡启动（git 进程 + 系统代理刷新都可能秒级）。
+            _ = Task.Run(() =>
             {
-                _parts.Acceleration.StartAccelerating(_parts.Settings.Port);
-            }
-            catch (Exception)
-            {
-                // 上次没成功关干净或端口不通时，启动仍要能进到托盘。
-            }
-
-            SyncUi();
+                try
+                {
+                    _parts.Acceleration.StartAccelerating(_parts.Settings.Port);
+                    Dispatcher.Invoke(SyncUi);
+                    Dispatcher.Invoke(SaveSettings);
+                }
+                catch (Exception)
+                {
+                    // 上次没成功关干净或端口不通时，启动仍要能进到托盘。
+                    Dispatcher.Invoke(SyncUi);
+                }
+            });
         }
     }
 
     private void ToggleAcceleration()
     {
-        Dispatcher.Invoke(() =>
+        // 开关流水线（git 进程、系统代理刷新）放线程池跑，UI 与托盘不卡。
+        _ = Task.Run(async () =>
         {
+            Exception? error = null;
             try
             {
                 if (_parts.Acceleration.IsAccelerating)
                 {
-                    _parts.Acceleration.StopAccelerating();
+                    await _parts.Acceleration.StopAcceleratingAsync();
                 }
                 else
                 {
-                    _parts.Acceleration.StartAccelerating(_parts.Settings.Port);
+                    await _parts.Acceleration.StartAcceleratingAsync(_parts.Settings.Port);
                 }
             }
             catch (Exception ex)
             {
-                // 开启失败必须保持「未加速」，服务内部已回滚全部设置。
-                System.Windows.MessageBox.Show($"开启加速没成功：{ex.Message}", "FastGitHub");
+                error = ex; // 服务内部已回滚全部设置，不会留在半开状态。
             }
 
-            SyncUi();
-            SaveSettings();
+            Dispatcher.Invoke(() =>
+            {
+                if (error is not null)
+                {
+                    System.Windows.MessageBox.Show($"开启加速没成功：{error.Message}", "FastGitHub");
+                }
+
+                SyncUi();
+                SaveSettings();
+            });
         });
     }
 

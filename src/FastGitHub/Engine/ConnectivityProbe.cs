@@ -136,14 +136,19 @@ public sealed class ConnectivityProbe
 
     public async Task<IReadOnlyList<HostProbeResult>> ProbeAllAsync(int port = 443, CancellationToken ct = default)
     {
-        var results = new List<HostProbeResult>(TargetHosts.Count);
-        foreach (string host in TargetHosts)
-        {
-            var (directOk, directMs) = await _direct.ConnectAsync(host, port, ct);
-            var (viaProxyOk, viaProxyMs) = await _accelerated.ConnectAsync(host, port, ct);
-            results.Add(new HostProbeResult(host, directOk, directOk ? directMs : null, viaProxyOk, viaProxyOk ? viaProxyMs : null));
-        }
+        // 各域名并行探（每个域名内部直连/加速串行）：总耗时从“求和”降到“最慢一家”。
+        List<Task<HostProbeResult>> tasks = TargetHosts
+            .Select(host => Task.Run(async () =>
+            {
+                var (directOk, directMs) = await _direct.ConnectAsync(host, port, ct);
+                var (viaProxyOk, viaProxyMs) = await _accelerated.ConnectAsync(host, port, ct);
+                return new HostProbeResult(host, directOk, directOk ? directMs : null, viaProxyOk, viaProxyOk ? viaProxyMs : null);
+            }, ct))
+            .ToList();
 
-        return results;
+        HostProbeResult[] results = await Task.WhenAll(tasks);
+        return TargetHosts
+            .Select((host, i) => results.First(r => r.Host == host))
+            .ToList();
     }
 }
