@@ -221,24 +221,23 @@ public sealed class LocalProxy : IDisposable
         TcpClient? upstream = null;
         string? connectedIp = null;
 
-        // 最快路径：主域名上次连通过的 IP 直接复用（第二个标签页/再次打开秒开），
-        // 跳过系统 DNS + DoH 两轮解析。仅对主站生效——子域名 IP 段不同，不能套用。
-        string? preferred = isMainSite && port == 443 ? _ipPool.GetPreferredIp() : null;
-        if (preferred is not null)
-        {
-            (upstream, connectedIp) = await ConnectUpstreamAsync([preferred], port, ct);
-        }
-
-        // 体检确认可用的池 IP 优先于系统 DNS：系统 DNS 常给出"能连但跑不动"的慢 IP
-        // （TCP/TLS 都通、首字节也快，但大页面传不动），而池里带 github.com SNI
-        // 实测可用的 IP 才是此刻的真主力。仅主站生效——子域名 IP 段不同。
-        if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
+        // 体检确认可用的池 IP 优先：实测快 IP 比"上次连得上"的更可信——
+        // _lastGood 可能是系统 DNS 给的慢 IP（能连但跑不动），体检数据是此刻实测的。
+        // 仅主站生效——子域名 IP 段不同。
+        if (isMainSite && port == 443 && _useIpPoolFallback)
         {
             IReadOnlyList<string> verified = _ipPool.GetVerifiedCandidates();
             if (verified.Count > 0)
             {
                 (upstream, connectedIp) = await ConnectUpstreamAsync(verified, port, ct);
             }
+        }
+
+        // 体检数据未积累时，退回"上次连通过的 IP"（第二个标签页/再次打开秒开）。
+        string? preferred = isMainSite && port == 443 ? _ipPool.GetPreferredIp() : null;
+        if (upstream is null && preferred is not null)
+        {
+            (upstream, connectedIp) = await ConnectUpstreamAsync([preferred], port, ct);
         }
 
         // 系统 DNS 优先（快），连不通再用 DoH 兑底（绕过污染）。
