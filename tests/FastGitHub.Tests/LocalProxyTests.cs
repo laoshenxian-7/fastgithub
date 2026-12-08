@@ -82,7 +82,8 @@ public sealed class LocalProxyTests : IAsyncLifetime
     [Fact]
     public async Task Connect_answers_504_when_all_dns_fails()
     {
-        using var proxy = new LocalProxy(new FailingDns(), preferredPort: 0, connectTimeout: TimeSpan.FromSeconds(2));
+        using var proxy = new LocalProxy(new FailingDns(), preferredPort: 0,
+            connectTimeout: TimeSpan.FromSeconds(2), useIpPoolFallback: false);
         proxy.Start();
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);

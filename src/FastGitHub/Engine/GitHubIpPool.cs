@@ -1,0 +1,63 @@
+namespace FastGitHub.Engine;
+
+/// <summary>
+/// GitHub 官方 IP 段的候选池，用作 DNS/DoH 给出的地址全部连不通时的兜底。
+/// 写死的是 GitHub 官方长期公布的 IP 段（不是一个会过期的具体 IP），
+/// 段内主机位取 GitHub 实际分配的低位地址；连上的地址会被记住，下次优先复用。
+/// </summary>
+public sealed class GitHubIpPool
+{
+    // GitHub 官方公布的 web IP 段（api.github.com/meta 的 web.hooks.git 段，IPv4）。
+    // 主机位取实际分配常见的低位（.3/.4/.5 等），避免盲扫整段。
+    private static readonly string[] StaticCandidates =
+    [
+        "140.82.112.3", "140.82.112.4", "140.82.113.3", "140.82.113.4",
+        "140.82.114.3", "140.82.114.4", "140.82.116.3", "140.82.116.4",
+        "20.205.243.166", "20.205.243.168",
+        "185.199.108.153", "185.199.109.153",
+        "192.30.255.112", "192.30.255.113",
+    ];
+
+    /// <summary>最近一次连通的地址（跨域名共享；GitHub 主站各域名 IP 段重叠）。</summary>
+    private string? _lastGood;
+
+    private readonly object _gate = new();
+
+    /// <summary>
+    /// 返回候选 IP：上次成功的排最前，其余按官方段顺序。
+    /// </summary>
+    public IReadOnlyList<string> GetCandidates()
+    {
+        lock (_gate)
+        {
+            if (_lastGood is null)
+            {
+                return StaticCandidates;
+            }
+
+            var list = new List<string>(StaticCandidates.Length + 1) { _lastGood };
+            foreach (string ip in StaticCandidates)
+            {
+                if (!string.Equals(ip, _lastGood, StringComparison.Ordinal))
+                {
+                    list.Add(ip);
+                }
+            }
+            return list;
+        }
+    }
+
+    /// <summary>记录一个连通的地址，供后续连接优先复用。</summary>
+    public void MarkGood(string ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _lastGood = ip;
+        }
+    }
+}

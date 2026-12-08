@@ -19,6 +19,7 @@ public sealed class LocalProxy : IDisposable
     private const int MaxHeadBytes = 32 * 1024;
 
     private readonly IDnsLookup _dns;
+    private readonly GitHubIpPool _ipPool = new();
     private readonly int _preferredPort;
     private readonly int _maxPortAttempts;
     private readonly TimeSpan _connectTimeout;
@@ -34,18 +35,22 @@ public sealed class LocalProxy : IDisposable
     /// <summary>最近一次收到连接的时间（UTC ticks）。</summary>
     private long _lastActivityTicks;
 
+    private readonly bool _useIpPoolFallback;
+
     public LocalProxy(
         IDnsLookup dns,
         int preferredPort = 18080,
         int maxPortAttempts = 20,
         TimeSpan? connectTimeout = null,
-        TimeSpan? idleTimeout = null)
+        TimeSpan? idleTimeout = null,
+        bool useIpPoolFallback = true)
     {
         _dns = dns ?? throw new ArgumentNullException(nameof(dns));
         _preferredPort = preferredPort;
         _maxPortAttempts = maxPortAttempts;
         _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(1);
         _idleTimeout = idleTimeout ?? TimeSpan.FromSeconds(60);
+        _useIpPoolFallback = useIpPoolFallback;
     }
 
     /// <summary>实际监听端口（preferredPort 被占用时依次 +1）。</summary>
@@ -210,25 +215,44 @@ public sealed class LocalProxy : IDisposable
             // 系统 DNS 解析失败，用 DoH。
         }
 
-        TcpClient? upstream = ips.Count > 0 ? await ConnectUpstreamAsync(ips, port, ct) : null;
+        TcpClient? upstream = null;
+        string? connectedIp = null;
+
+        if (ips.Count > 0)
+        {
+            (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct);
+        }
+
         if (upstream is null)
         {
             // 系统 DNS 的 IP 全部连不通或解析失败，用 DoH 取真实地址再试。
             try
             {
                 ips = await _dns.ResolveAsync(host, ct);
-                upstream = await ConnectUpstreamAsync(ips, port, ct);
+                (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct);
             }
             catch (Exception)
             {
-                // DoH 也失败，放弃。
+                // DoH 也失败，继续兜底。
             }
+        }
+
+        if (upstream is null && port == 443 && _useIpPoolFallback)
+        {
+            // DNS 和 DoH 给出的 IP 都连不通时（常见于 DNS 被污染成唯一不可用地址），
+            // 从 GitHub 官方 IP 段候选池里逐个试，找到能连的并记住，供后续复用。
+            (upstream, connectedIp) = await ConnectUpstreamAsync(_ipPool.GetCandidates(), port, ct);
         }
 
         if (upstream is null)
         {
             await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
             return;
+        }
+
+        if (connectedIp is not null)
+        {
+            _ipPool.MarkGood(connectedIp);
         }
 
         using var _ = upstream;
@@ -540,7 +564,8 @@ public sealed class LocalProxy : IDisposable
         }
     }
 
-    private async Task<TcpClient?> ConnectUpstreamAsync(IReadOnlyList<string> ips, int port, CancellationToken ct)
+    private async Task<(TcpClient? Client, string? Ip)> ConnectUpstreamAsync(
+        IReadOnlyList<string> ips, int port, CancellationToken ct)
     {
         foreach (string ip in ips)
         {
@@ -560,7 +585,7 @@ public sealed class LocalProxy : IDisposable
                 linked.CancelAfter(_connectTimeout);
                 var tcp = NewTcpClient();
                 await tcp.ConnectAsync(address, port, linked.Token);
-                return tcp;
+                return (tcp, ip);
             }
             catch (Exception)
             {
@@ -568,7 +593,7 @@ public sealed class LocalProxy : IDisposable
             }
         }
 
-        return null;
+        return (null, null);
     }
 
     private static TcpClient NewTcpClient()
