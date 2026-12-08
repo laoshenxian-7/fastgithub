@@ -19,7 +19,7 @@ Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（�
 上次成功的 IP（秒开复用）
   → 体检确认可用的池 IP（带 github.com SNI 实测，5 分钟有效）
   → 系统 DNS
-  → DoH（AliDNS 主 + Cloudflare 兜底，1.5s 超时快速跳过）
+  → DoH（AliDNS 主 + Cloudflare 兜底，统一 3s 超时）
   → GitHub 官方 IP 段池兜底
 ```
 
