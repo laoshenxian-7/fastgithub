@@ -12,10 +12,8 @@ namespace FastGitHub.Shell;
 public sealed class AccelerationService : IDisposable
 {
     private readonly DohResolver _resolver;
-    private readonly IGitRunner _git;
     private readonly ISystemProxyStore _proxyStore;
     private readonly ActiveStateFile _activeStateFile;
-    private readonly GitProxyConfigurator _gitProxy;
     private readonly ProxyConfigurator _systemProxy;
     private LocalProxy? _proxy;
 
@@ -24,14 +22,11 @@ public sealed class AccelerationService : IDisposable
 
     public AccelerationService(
         ISystemProxyStore? proxyStore = null,
-        IGitRunner? git = null,
         ActiveStateFile? activeStateFile = null)
     {
         _resolver = new DohResolver(DohHttpClient.CreateClient);
-        _git = git ?? new SystemGitRunner();
         _proxyStore = proxyStore ?? new RegistryProxyStore();
         _activeStateFile = activeStateFile ?? new ActiveStateFile();
-        _gitProxy = new GitProxyConfigurator(_git);
         _systemProxy = new ProxyConfigurator(_proxyStore);
     }
 
@@ -52,7 +47,6 @@ public sealed class AccelerationService : IDisposable
         }
 
         stale.RestoreProxy(_proxyStore);
-        GitProxyConfigurator.RestoreFromBackup(_git, stale.GitHttp, stale.GitHttps);
         _activeStateFile.Clear();
         return true;
     }
@@ -129,20 +123,14 @@ public sealed class AccelerationService : IDisposable
             }
 
             int port = proxy.Port;
-            // 持久化还原载荷后再动注册表/git：进程中途崩了，下次启动也能还原。
+            // 持久化还原载荷后再动注册表：进程中途崩了，下次启动也能还原。
             SystemProxyState original = _proxyStore.Read();
-            string gitHttpBackup = ReadGitValue("http.proxy");
-            string gitHttpsBackup = ReadGitValue("https.proxy");
-            _activeStateFile.Write(port, original, gitHttpBackup, gitHttpsBackup);
-
-            _systemProxy.Enable(port);
-            _gitProxy.Enable(port);
+            _activeStateFile.Write(port, original);
         }
         catch (Exception)
         {
             // 写了一半就全数回退，绝不把网络设置留在半开状态。
             _activeStateFile.Clear();
-            _gitProxy.Restore();
             _systemProxy.Restore();
             proxy.Dispose();
             throw;
@@ -161,7 +149,6 @@ public sealed class AccelerationService : IDisposable
             return;
         }
 
-        _gitProxy.Restore();
         _systemProxy.Restore();
         _activeStateFile.Clear();
         _proxy?.Dispose();
@@ -180,7 +167,6 @@ public sealed class AccelerationService : IDisposable
 
         try
         {
-            _gitProxy.Restore();
             _systemProxy.Restore();
             _activeStateFile.Clear();
         }
@@ -213,20 +199,6 @@ public sealed class AccelerationService : IDisposable
         {
             return false;
         }
-    }
-
-    private string ReadGitValue(string key)
-    {
-        var (output, exitCode) = _git.Run("config", "--global", key);
-        return exitCode == 0 ? output : string.Empty;
-    }
-
-    public async Task<IReadOnlyList<HostProbeResult>> ProbeAsync()
-    {
-        var probe = new ConnectivityProbe(
-            new DirectConnector(TimeSpan.FromSeconds(3)),
-            new AcceleratedConnector(_resolver, TimeSpan.FromSeconds(3)));
-        return await probe.ProbeAllAsync();
     }
 
     public void Dispose()

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -109,114 +108,6 @@ public sealed class ProxyConfigurator
     }
 }
 
-/// <summary>git 代理命令执行口（测试可 mock）。</summary>
-public interface IGitRunner
-{
-    /// <summary>执行 git 命令，返回 (stdout, 退出码)；找不到 git 时退出码非 0 且 stdout 为空。</summary>
-    (string Output, int ExitCode) Run(params string[] args);
-}
-
-/// <summary>默认实现：调系统 git。CreateNoWindow=true：GUI 程序拉起的 console 子进程不闪窗。</summary>
-public sealed class SystemGitRunner : IGitRunner
-{
-    public (string Output, int ExitCode) Run(params string[] args)
-    {
-        try
-        {
-            var startInfo = new ProcessStartInfo("git")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true, // CREATE_NO_WINDOW：不弹控制台窗口。
-                RedirectStandardOutput = true,
-            };
-            foreach (string argument in args)
-            {
-                startInfo.ArgumentList.Add(argument);
-            }
-
-            using var process = new Process { StartInfo = startInfo };
-            process.Start();
-            string output = process.StandardOutput.ReadToEnd().Trim();
-            process.WaitForExit();
-            return (output, process.ExitCode);
-        }
-        catch (Exception)
-        {
-            return (string.Empty, -1); // 没装 git / 起不来：当作“原本没设”。
-        }
-    }
-}
-
-/// <summary>git 全局 http.proxy / https.proxy 的接管与还原；git CLI 只访问 GitHub 域名，直给 host:port 是安全的。</summary>
-public sealed class GitProxyConfigurator
-{
-    private readonly IGitRunner _git;
-    private (string Http, string Https)? _backup;
-
-    public GitProxyConfigurator(IGitRunner git)
-    {
-        _git = git ?? throw new ArgumentNullException(nameof(git));
-    }
-
-    public bool IsEnabled { get; private set; }
-
-    public void Enable(int port)
-    {
-        _backup ??= ReadAll();
-        string server = $"http://127.0.0.1:{port}";
-        _git.Run("config", "--global", "http.proxy", server);
-        _git.Run("config", "--global", "https.proxy", server);
-        IsEnabled = true;
-    }
-
-    public void Restore()
-    {
-        if (_backup is null)
-        {
-            return;
-        }
-
-        RestoreValues(_git, _backup.Value.Http, _backup.Value.Https);
-        _backup = null;
-        IsEnabled = false;
-    }
-
-    /// <summary>崩溃恢复：用上次持久化的原值还原 git 配置（空串 = 原本没设，要 unset）。</summary>
-    public static void RestoreFromBackup(IGitRunner git, string http, string https)
-    {
-        RestoreValues(git, http, https);
-    }
-
-    private (string Http, string Https) ReadAll()
-    {
-        return (ReadValue("http.proxy"), ReadValue("https.proxy"));
-    }
-
-    private static void RestoreValues(IGitRunner git, string http, string https)
-    {
-        SetOrUnset(git, "http.proxy", http);
-        SetOrUnset(git, "https.proxy", https);
-    }
-
-    private static void SetOrUnset(IGitRunner git, string key, string value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            git.Run("config", "--global", "--unset", key);
-        }
-        else
-        {
-            git.Run("config", "--global", key, value);
-        }
-    }
-
-    private string ReadValue(string key)
-    {
-        var (output, exitCode) = _git.Run("config", "--global", key);
-        return exitCode == 0 ? output : string.Empty;
-    }
-}
-
 /// <summary>
 /// 半开状态标记：写注册表/git 之前持久化完整还原载荷，进程崩溃也能在下次启动时恢复。
 /// </summary>
@@ -232,15 +123,13 @@ public sealed class ActiveStateFile
     private static string SettingsStorePath() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FastGitHub");
 
-    public void Write(int port, SystemProxyState proxyBackup, string gitHttp, string gitHttps)
+    public void Write(int port, SystemProxyState proxyBackup)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var state = new ActiveState
         {
             Port = port,
             Proxy = proxyBackup,
-            GitHttp = gitHttp,
-            GitHttps = gitHttps,
         };
         File.WriteAllText(_path, JsonSerializer.Serialize(state, Options));
     }
@@ -288,11 +177,6 @@ public sealed class ActiveState
 
     /// <summary>写 PAC 之前读到的系统代理原值。</summary>
     public SystemProxyState Proxy { get; set; } = new(0, string.Empty, string.Empty, string.Empty);
-
-    /// <summary>写代理之前 git http.proxy 原值（空串 = 原本没设）。</summary>
-    public string GitHttp { get; set; } = string.Empty;
-
-    public string GitHttps { get; set; } = string.Empty;
 
     /// <summary>用载荷还原系统代理；当前 AutoConfigUrl 不是我们写的 PAC 时不动注册表。</summary>
     public void RestoreProxy(ISystemProxyStore store)

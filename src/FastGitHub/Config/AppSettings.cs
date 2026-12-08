@@ -8,8 +8,6 @@ public sealed class AppSettings
 {
     public int Port { get; set; } = 18080;
 
-    public bool RememberLastState { get; set; }
-
     public bool LastEnabled { get; set; }
 }
 

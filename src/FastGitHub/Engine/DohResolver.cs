@@ -65,6 +65,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
     private const int MaxCacheEntries = 512;
     private readonly Dictionary<string, (IReadOnlyList<string> Ips, DateTime ExpiresUtc)> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _failedUntilUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<DohTarget, HttpClient> _clients = new();
     private readonly object _gate = new();
 
     public DohResolver(
@@ -119,7 +120,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    using var http = _clientFactory(target);
+                    var http = GetOrCreateClient(target);
                     var (ips, ttlSeconds) = await QueryAsync(http, target, name).ConfigureAwait(false);
                     if (ips.Count > 0)
                     {
@@ -179,6 +180,22 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         DohEndpoint endpoint = _endpoints[index];
         _endpoints.RemoveAt(index);
         _endpoints.Insert(toFront ? 0 : _endpoints.Count, endpoint);
+    }
+
+    private HttpClient GetOrCreateClient(DohTarget target)
+    {
+        // 缓存 HttpClient：SocketsHttpHandler 内部连接池可复用，避免每次查询都新建/销毁。
+        lock (_gate)
+        {
+            if (_clients.TryGetValue(target, out var existing))
+            {
+                return existing;
+            }
+
+            var created = _clientFactory(target);
+            _clients[target] = created;
+            return created;
+        }
     }
 
     private static IEnumerable<DohTarget> Targets(DohEndpoint endpoint)
@@ -304,5 +321,13 @@ public sealed class DohResolver : IDnsLookup, IDisposable
 
     public void Dispose()
     {
+        lock (_gate)
+        {
+            foreach (var client in _clients.Values)
+            {
+                client.Dispose();
+            }
+            _clients.Clear();
+        }
     }
 }

@@ -8,7 +8,7 @@ namespace FastGitHub.Engine;
 /// </summary>
 public static class DohHttpClient
 {
-    public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(3);
 
     public static HttpClient CreateClient(DohTarget target)
     {

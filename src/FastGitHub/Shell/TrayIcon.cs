@@ -35,14 +35,8 @@ public sealed class TrayIcon : IDisposable
         _enableItem.Click += (_, _) => ToggleRequested?.Invoke();
         _disableItem.Click += (_, _) => ToggleRequested?.Invoke();
 
-        var statusItem = new ToolStripMenuItem("查看状态");
-        statusItem.Click += (_, _) => ShowWindowRequested?.Invoke();
-
         var settingsItem = new ToolStripMenuItem("设置");
         settingsItem.Click += (_, _) => ShowWindowRequested?.Invoke();
-
-        var copyGitItem = new ToolStripMenuItem("复制 git 代理命令");
-        copyGitItem.Click += (_, _) => CopyGitCommandsRequested?.Invoke();
 
         var exitItem = new ToolStripMenuItem("退出");
         exitItem.Click += (_, _) => ExitRequested?.Invoke();
@@ -54,9 +48,7 @@ public sealed class TrayIcon : IDisposable
                 _enableItem,
                 _disableItem,
                 new ToolStripSeparator(),
-                statusItem,
                 settingsItem,
-                copyGitItem,
                 new ToolStripSeparator(),
                 exitItem,
             },
@@ -70,9 +62,6 @@ public sealed class TrayIcon : IDisposable
     public event Action? ShowWindowRequested;
 
     public event Action? ExitRequested;
-
-    /// <summary>把「不接管 git 时手动配置」的两行命令复制到剪贴板。</summary>
-    public event Action? CopyGitCommandsRequested;
 
     public void Update(bool accelerating)
     {
@@ -92,7 +81,7 @@ public sealed class TrayIcon : IDisposable
     }
 
     /// <summary>没有随包图标资源，这里用代码画一个 16x16 的简单图标。</summary>
-    private static Icon CreateIcon(Color color)
+    public static Icon CreateIcon(Color color)
     {
         using var bitmap = new Bitmap(16, 16);
         using (var g = Graphics.FromImage(bitmap))

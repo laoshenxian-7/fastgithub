@@ -208,8 +208,16 @@ public sealed class LocalProxy : IDisposable
         }
         catch (Exception)
         {
-            await WriteRawAsync(clientStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
-            return;
+            // DoH 全部失败时回退系统 DNS：宁可试可能被污染的地址，也比直接 502 好。
+            try
+            {
+                ips = await SystemDnsFallbackAsync(host, ct);
+            }
+            catch (Exception)
+            {
+                await WriteRawAsync(clientStream, "HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                return;
+            }
         }
 
         TcpClient? upstream = await ConnectUpstreamAsync(ips, port, ct);
@@ -490,6 +498,13 @@ function FindProxyForURL(url, host) {
         byte[] bytes = Encoding.ASCII.GetBytes(text);
         await stream.WriteAsync(bytes.AsMemory());
         await stream.FlushAsync();
+    }
+
+    /// <summary>DoH 失败时用系统 DNS 兑底解析（可能被污染，但总比 502 好）。</summary>
+    private static async Task<IReadOnlyList<string>> SystemDnsFallbackAsync(string host, CancellationToken ct)
+    {
+        IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct);
+        return addresses.Select(a => a.ToString()).ToList();
     }
 
     private static bool TryParseHostPort(string target, out string host, out int port)

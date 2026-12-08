@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using FastGitHub.Config;
 using FastGitHub.Engine;
@@ -19,6 +20,7 @@ public partial class App : System.Windows.Application
 
     private readonly Parts _parts = new();
     private Mutex? _instanceMutex;
+    private System.Threading.Timer? _trimTimer;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -43,7 +45,7 @@ public partial class App : System.Windows.Application
         {
             _parts.Acceleration.RecoverIfStale();
 
-            if (_parts.Settings.RememberLastState && _parts.Settings.LastEnabled)
+            if (_parts.Settings.LastEnabled)
             {
                 // 后台开启，别卡启动（git 进程 + 系统代理刷新都可能秒级）。
                 try
@@ -69,9 +71,14 @@ public partial class App : System.Windows.Application
         _parts.Tray.ToggleRequested += ToggleAcceleration;
         _parts.Tray.ShowWindowRequested += ShowMainWindow;
         _parts.Tray.ExitRequested += ExitApplication;
-        _parts.Tray.CopyGitCommandsRequested += CopyGitCommands;
+
+        // 空闲时把工作集还给系统，避免托盘常驻进程长期占着内存。
+        _trimTimer = new System.Threading.Timer(MaybeTrim, null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
 
         SyncUi();
+
+        // 启动时显示主窗口，让程序出现在任务栏。
+        ShowMainWindow();
     }
 
     private void ToggleAcceleration()
@@ -109,18 +116,6 @@ public partial class App : System.Windows.Application
         });
     }
 
-    private void CopyGitCommands()
-    {
-        Dispatcher.Invoke(() =>
-        {
-            int port = _parts.Acceleration.IsAccelerating ? _parts.Acceleration.Port : _parts.Settings.Port;
-            string commands =
-                $"git config --global http.proxy http://127.0.0.1:{port}\n" +
-                $"git config --global https.proxy http://127.0.0.1:{port}";
-            System.Windows.Clipboard.SetText(commands);
-        });
-    }
-
     private void ShowMainWindow()
     {
         Dispatcher.Invoke(() =>
@@ -134,6 +129,7 @@ public partial class App : System.Windows.Application
             _parts.Window.Show();
             _parts.Window.WindowState = WindowState.Normal;
             _parts.Window.Activate();
+            _parts.Window.Closed += (_, _) => _parts.Window = null;
         });
     }
 
@@ -156,10 +152,25 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _trimTimer?.Dispose();
         SaveSettings();
         _parts.Acceleration.Dispose();
         _parts.Tray.Dispose();
         _instanceMutex?.Dispose();
         base.OnExit(e);
     }
+
+    private void MaybeTrim(object? _)
+    {
+        // 无活跃隧道时把工作集还给 OS；不做 GC.Collect，避免冻结 UI 线程。
+        if (_parts.Acceleration.IsAccelerating)
+        {
+            return;
+        }
+
+        SetProcessWorkingSetSize(System.Diagnostics.Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 }

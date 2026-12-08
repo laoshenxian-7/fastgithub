@@ -97,113 +97,6 @@ public sealed class ProxyConfiguratorTests
     }
 }
 
-public sealed class GitProxyConfiguratorTests
-{
-    /// <summary>内存版 git config：记录每次调用，模拟"原本设了代理 / 原本没设"两种用户。</summary>
-    private sealed class FakeGit : IGitRunner
-    {
-        public Dictionary<string, string> Values { get; }
-
-        public List<string[]> Calls { get; } = new();
-
-        public FakeGit(Dictionary<string, string>? values = null)
-        {
-            Values = values ?? new Dictionary<string, string>();
-        }
-
-        public (string Output, int ExitCode) Run(params string[] args)
-        {
-            Calls.Add(args);
-            Assert.Equal("config", args[0]);
-            Assert.Equal("--global", args[1]);
-
-            // 形式：读 [config,--global,键] / 写 [config,--global,键,值] / 删 [config,--global,--unset,键]。
-            if (args.Length == 4 && args[2] == "--unset")
-            {
-                Values.Remove(args[3]);
-                return (string.Empty, 0);
-            }
-
-            if (args.Length == 4)
-            {
-                Values[args[2]] = args[3];
-                return (string.Empty, 0);
-            }
-
-            // 读：原本没设时 git 退出码 1。
-            return Values.TryGetValue(args[2], out string? value) ? (value, 0) : (string.Empty, 1);
-        }
-    }
-
-    [Fact]
-    public void Enable_points_both_protocols_at_local_port()
-    {
-        var git = new FakeGit();
-        var configurator = new GitProxyConfigurator(git);
-
-        configurator.Enable(18080);
-
-        Assert.True(configurator.IsEnabled);
-        Assert.Equal("http://127.0.0.1:18080", git.Values["http.proxy"]);
-        Assert.Equal("http://127.0.0.1:18080", git.Values["https.proxy"]);
-    }
-
-    [Fact]
-    public void Restore_returns_original_values_when_user_had_proxy()
-    {
-        var git = new FakeGit(new Dictionary<string, string>
-        {
-            ["http.proxy"] = "http://corp-proxy:3128",
-            ["https.proxy"] = "http://corp-proxy:3128",
-        });
-        var configurator = new GitProxyConfigurator(git);
-        configurator.Enable(18080);
-
-        configurator.Restore();
-
-        Assert.False(configurator.IsEnabled);
-        Assert.Equal("http://corp-proxy:3128", git.Values["http.proxy"]);
-        Assert.Equal("http://corp-proxy:3128", git.Values["https.proxy"]);
-    }
-
-    [Fact]
-    public void Restore_unsets_when_user_had_no_proxy()
-    {
-        var git = new FakeGit();
-        var configurator = new GitProxyConfigurator(git);
-        configurator.Enable(18080);
-
-        configurator.Restore();
-
-        Assert.False(git.Values.ContainsKey("http.proxy"));
-        Assert.False(git.Values.ContainsKey("https.proxy"));
-    }
-
-    [Fact]
-    public void Restore_without_enable_is_a_no_op()
-    {
-        var git = new FakeGit();
-        var configurator = new GitProxyConfigurator(git);
-
-        configurator.Restore();
-
-        Assert.Empty(git.Calls);
-    }
-
-    [Fact]
-    public void RestoreFromBackup_writes_persisted_originals()
-    {
-        var git = new FakeGit();
-        git.Values["http.proxy"] = "http://127.0.0.1:18080";
-        git.Values["https.proxy"] = "http://127.0.0.1:18080";
-
-        GitProxyConfigurator.RestoreFromBackup(git, "http://corp:3128", "");
-
-        Assert.Equal("http://corp:3128", git.Values["http.proxy"]);
-        Assert.False(git.Values.ContainsKey("https.proxy")); // 空串 = 原本没设，要 unset。
-    }
-}
-
 public sealed class ActiveStateFileTests : IDisposable
 {
     private readonly string _dir;
@@ -240,15 +133,13 @@ public sealed class ActiveStateFileTests : IDisposable
     {
         var file = new ActiveStateFile(_path);
         var original = new SystemProxyState(0, "http://old-proxy:3128", "localhost", "http://old.pac");
-        file.Write(18080, original, "http://corp:3128", "");
+        file.Write(18080, original);
 
         ActiveState? state = file.TryRead();
 
         Assert.NotNull(state);
         Assert.Equal(18080, state!.Port);
         Assert.Equal(original, state.Proxy);
-        Assert.Equal("http://corp:3128", state.GitHttp);
-        Assert.Equal(string.Empty, state.GitHttps);
 
         file.Clear();
         Assert.Null(file.TryRead());
@@ -259,7 +150,7 @@ public sealed class ActiveStateFileTests : IDisposable
     {
         var original = new SystemProxyState(0, "http://old-proxy:3128", "localhost", "http://old.pac");
         var file = new ActiveStateFile(_path);
-        file.Write(18080, original, "", "");
+        file.Write(18080, original);
         ActiveState state = file.TryRead()!;
 
         var store = new FakeStore(new SystemProxyState(0, "http://old-proxy:3128", "localhost", "http://127.0.0.1:18080/proxy.pac"));
@@ -274,7 +165,7 @@ public sealed class ActiveStateFileTests : IDisposable
     {
         var original = new SystemProxyState(0, "http://old-proxy:3128", "", "");
         var file = new ActiveStateFile(_path);
-        file.Write(18080, original, "", "");
+        file.Write(18080, original);
         ActiveState state = file.TryRead()!;
 
         // 别的程序已经占上了自动代理脚本——绝不覆盖。

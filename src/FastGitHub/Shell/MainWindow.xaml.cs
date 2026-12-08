@@ -1,19 +1,13 @@
 using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using FastGitHub.Config;
-using FastGitHub.Engine;
 
 namespace FastGitHub.Shell;
 
-/// <summary>状态表里的一行（把 bool 和耗时拼成直白文字）。</summary>
-public sealed class StatusRow
-{
-    public string Host { get; init; } = string.Empty;
-    public string Direct { get; init; } = string.Empty;
-    public string Accelerated { get; init; } = string.Empty;
-}
-
-/// <summary>唯一的主窗口：加速开关 + 5 个域名状态 + 连通性检测。</summary>
+/// <summary>唯一的主窗口：加速开关 + 打开 GitHub + 端口设置。</summary>
 public partial class MainWindow : Window
 {
     private readonly AccelerationService _acceleration;
@@ -29,11 +23,15 @@ public partial class MainWindow : Window
 
         InitializeComponent();
 
+        // 设置窗口图标（任务栏显示）
+        var icon = TrayIcon.CreateIcon(Color.FromArgb(46, 168, 79));
+        using var ms = new MemoryStream();
+        icon.ToBitmap().Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+        ms.Position = 0;
+        Icon = System.Windows.Media.Imaging.BitmapFrame.Create(ms);
+        icon.Dispose();
+
         PortBox.Text = settings.Port.ToString();
-        RememberCheck.IsChecked = settings.RememberLastState;
-        StatusList.ItemsSource = ConnectivityProbe.TargetHosts
-            .Select(host => new StatusRow { Host = host, Direct = "未检测", Accelerated = "未检测" })
-            .ToList();
 
         SyncFromService();
     }
@@ -135,31 +133,6 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void ProbeButton_Click(object sender, RoutedEventArgs e)
-    {
-        ProbeButton.IsEnabled = false;
-        LastProbeText.Text = "正在检测…";
-        try
-        {
-            IReadOnlyList<HostProbeResult> results = await _acceleration.ProbeAsync();
-            StatusList.ItemsSource = results.Select(ToRow).ToList();
-            LastProbeText.Text = $"检测完成 {DateTime.Now:HH:mm:ss}";
-        }
-        catch (Exception ex)
-        {
-            LastProbeText.Text = $"这次检测没完成：{ex.Message}";
-        }
-        finally
-        {
-            ProbeButton.IsEnabled = true;
-        }
-    }
-
-    private void RememberCheck_Changed(object sender, RoutedEventArgs e)
-    {
-        SaveSettings();
-    }
-
     private void PortBox_LostFocus(object sender, RoutedEventArgs e)
     {
         SaveSettings();
@@ -176,23 +149,7 @@ public partial class MainWindow : Window
             LastProbeText.Text = "端口需是 1~65535 之间的数字，这次没保存。";
         }
 
-        _settings.RememberLastState = RememberCheck.IsChecked == true;
         _settings.LastEnabled = _acceleration.IsAccelerating;
         _store.Save(_settings);
-    }
-
-    private static StatusRow ToRow(HostProbeResult result)
-    {
-        return new StatusRow
-        {
-            Host = result.Host,
-            Direct = Format(result.DirectOk, result.DirectMs),
-            Accelerated = Format(result.ViaProxyOk, result.ViaProxyMs),
-        };
-    }
-
-    private static string Format(bool ok, int? milliseconds)
-    {
-        return ok ? $"✅ {milliseconds} 毫秒" : "❌ 打不开";
     }
 }

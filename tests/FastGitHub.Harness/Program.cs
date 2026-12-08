@@ -19,35 +19,6 @@ internal static class Program
         .CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
         ?.GetValue("ProxyServer") ?? "";
 
-    private static (string Value, int Code) GitRead(string key)
-    {
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo("git", $"config --global {key}")
-            { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
-            using var p = System.Diagnostics.Process.Start(psi)!;
-            var output = p.StandardOutput.ReadToEnd().Trim();
-            p.WaitForExit();
-            return (output, p.ExitCode);
-        }
-        catch { return ("", -1); }
-    }
-
-    private static void GitSet(string key, string? val)
-    {
-        string args = val is null ? $"config --global --unset {key}" : $"config --global {key} {val}";
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo("git", args)
-            { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
-            using var p = System.Diagnostics.Process.Start(psi)!;
-            p.WaitForExit();
-        }
-        catch { }
-    }
-
-    private static string Git(string key) => GitRead(key).Value;
-
     private static bool PortIdle()
     {
         try
@@ -75,7 +46,6 @@ internal static class Program
         string mode = args.Length > 0 ? args[0] : "all";
         Console.Error.WriteLine("MODE=" + mode);
         if (mode == "proxy") { return ProxyOnly(); }
-        if (mode == "git") { return GitOnly(); }
         if (mode == "reg") { return RegOnly(); }
         if (mode == "doh") { return DohOnly(); }
         if (mode == "serve") { return ServeOnly(); }
@@ -101,18 +71,6 @@ internal static class Program
         catch (Exception ex) { var status = ex is WebException we && we.Response is HttpWebResponse r ? (int)r.StatusCode : -1; Console.Error.WriteLine("connect-ex: " + ex.GetType().Name + " msg=" + ex.Message + " status=" + status); }
         svc.StopAccelerating();
         Console.Error.WriteLine("stopped");
-        return 0;
-    }
-
-    private static int GitOnly()
-    {
-        var git = new SystemGitRunner();
-        Console.Error.WriteLine("read1='" + GitRead("http.proxy").Value + "'");
-        var r = git.Run("config", "--global", "http.proxy", "http://127.0.0.1:18080");
-        Console.Error.WriteLine("set-exit=" + r.ExitCode + " out='" + r.Output + "'");
-        Console.Error.WriteLine("read2='" + GitRead("http.proxy").Value + "'");
-        var u = git.Run("config", "--global", "--unset", "http.proxy");
-        Console.Error.WriteLine("unset-exit=" + u.ExitCode);
         return 0;
     }
 
@@ -159,11 +117,9 @@ internal static class Program
         var svc = new AccelerationService();
         string originalAuto = AutoCfg();
         string originalSrv = ProxySrv();
-        string gitOrigHttp = Git("http.proxy");
-        string gitOrigHttps = Git("https.proxy");
         string activePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FastGitHub", "active.json");
-        Console.WriteLine($"[INFO] 原值: AutoConfigUrl='{originalAuto}' ProxyServer='{originalSrv}' gitHttp='{gitOrigHttp}' gitHttps='{gitOrigHttps}'");
+        Console.WriteLine($"[INFO] 原值: AutoConfigUrl='{originalAuto}' ProxyServer='{originalSrv}'");
 
         // ---------- 1. 开启 ----------
         Console.Error.WriteLine("STEP1-before-start");
@@ -180,8 +136,6 @@ internal static class Program
         }
 
         Check(ProxySrv() == originalSrv, "ProxyServer 原值未动", $"ProxyServer 被改成 '{ProxySrv()}'");
-        Check(Git("http.proxy") == "http://127.0.0.1:18080" && Git("https.proxy") == "http://127.0.0.1:18080",
-            "git 接管", $"git http='{Git("http.proxy")}' https='{Git("https.proxy")}'");
         Check(File.Exists(activePath), "active.json 落盘", "active.json 缺失");
 
         string pac;
@@ -211,8 +165,6 @@ internal static class Program
         // ---------- 2. 关闭 ----------
         svc.StopAccelerating();
         Check(AutoCfg() == originalAuto, "关闭后 AutoConfigUrl 还原", $"未还原: '{AutoCfg()}'");
-        Check(Git("http.proxy") == gitOrigHttp && Git("https.proxy") == gitOrigHttps, "关闭后 git 还原",
-            $"git http='{Git("http.proxy")}' (期望 '{gitOrigHttp}')");
         Check(!File.Exists(activePath), "关闭后 active.json 清除", "active.json 残留");
         Check(PortIdle(), "关闭后端口无监听", "端口仍在监听");
 
@@ -226,15 +178,12 @@ internal static class Program
         {
             Port = 18081,
             Proxy = new SystemProxyState(0, originalSrv, "", originalAuto),
-            GitHttp = gitOrigHttp,
-            GitHttps = gitOrigHttps,
         }));
 
         var svc2 = new AccelerationService();
         bool recovered = svc2.RecoverIfStale();
         Check(recovered, "RecoverIfStale 识别到残留", "没识别到残留");
         Check(AutoCfg() == originalAuto, "崩溃恢复还原 AutoConfigUrl", $"未还原: '{AutoCfg()}'");
-        Check(Git("http.proxy") == gitOrigHttp, "崩溃恢复还原 git", $"git http='{Git("http.proxy")}' (期望 '{gitOrigHttp}')");
         Check(!File.Exists(activePath), "崩溃恢复清除标记", "标记残留");
 
         Console.WriteLine(_fails == 0 ? "==== 全部通过 ====" : $"==== {_fails} 项失败 ====");
