@@ -121,9 +121,7 @@ public sealed class LocalProxy : IDisposable
         try
         {
             using var owned = client;
-            // 与上游一致：接受侧也缩小内核收发缓冲，降低高并发时的内存占用。
-            client.SendBufferSize = 16 * 1024;
-            client.ReceiveBufferSize = 16 * 1024;
+            client.NoDelay = true;
             var head = new HeadReader(client.GetStream(), _idleTimeout, ct);
             using var _head = head;
 
@@ -239,6 +237,10 @@ public sealed class LocalProxy : IDisposable
         if (headers is null)
         {
             await WriteRawAsync(clientStream, "HTTP/1.1 200 Connection Established\r\n\r\n");
+            // CONNECT 隧道：浏览器紧接着发 TLS ClientHello。
+            // 把 record 头拆成单独一个 TCP 包再发剩余，绕开只看首包的 SNI 阻断；
+            // 不改动任何字节，TLS transcript 与证书校验都不受影响。
+            await RelayClientHelloFragmentedAsync(clientStream, upstreamStream, host, ct);
         }
         else
         {
@@ -266,6 +268,105 @@ public sealed class LocalProxy : IDisposable
         pumpCts.Cancel();
         await Task.WhenAll(toUpstream, toClient);
     }
+
+    /// <summary>
+    /// CONNECT 隧道建立后，把浏览器 ClientHello 的 record 头拆成单独 TCP 包发送，
+    /// 隔一小段时间再发其余字节。部分中间设备只检查每个 TCP 包的首部负载，
+    /// 首包只有 5 字节时看不到 SNI 里的 github.com 就放行；服务端在 TCP 层重组后
+    /// 拿到完整、未经改动的 ClientHello，TLS transcript 与证书校验均不受影响。
+    /// 只对 github.com 主域名做（子域名握手本来就通，不引入额外延迟）。
+    /// 任何异常都退回原样转发，绝不因分片失败而掐断连接。
+    /// </summary>
+    private async Task RelayClientHelloFragmentedAsync(
+        NetworkStream client, NetworkStream upstream, string host, CancellationToken ct)
+    {
+        // 子域名不需要分片：它们的 SNI 不被阻断，分片只会平白增加约 0.2s 延迟。
+        bool needFragment = string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase);
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        int length = 0; // 提到 try 外，读超时时 catch 也要把已读字节转发出去。
+        try
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            // 先读一块。需要分片时，尽量把整条 ClientHello record 收齐再按 5 字节切开。
+            while (length < buffer.Length)
+            {
+                int read = await client.ReadAsync(buffer.AsMemory(length), readCts.Token);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                length += read;
+
+                if (!needFragment)
+                {
+                    break; // 不分片：读一块就转，交给后续 pump 继续。
+                }
+
+                // 非 TLS handshake 原样转发，不再等。
+                if (length < 1 || buffer[0] != 0x16)
+                {
+                    break;
+                }
+
+                // record 头齐了且声明的整条消息已读完即可分片。
+                if (length >= 5)
+                {
+                    int recordLen = (buffer[3] << 8) | buffer[4];
+                    if (length >= 5 + recordLen)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (length <= 0)
+            {
+                return;
+            }
+
+            if (needFragment && length > 5)
+            {
+                // 前 5 字节（record 头）单独发一个包，延迟后再发其余。
+                await upstream.WriteAsync(buffer.AsMemory(0, 5), ct);
+                await upstream.FlushAsync(ct);
+                await Task.Delay(ClientHelloSplitDelay, ct);
+                await upstream.WriteAsync(buffer.AsMemory(5, length - 5), ct);
+                await upstream.FlushAsync(ct);
+            }
+            else
+            {
+                await upstream.WriteAsync(buffer.AsMemory(0, length), ct);
+                await upstream.FlushAsync(ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 读超时：把已读到的字节原样转发出去，不让隧道卡死。
+            if (length > 0)
+            {
+                try
+                {
+                    await upstream.WriteAsync(buffer.AsMemory(0, length), ct);
+                    await upstream.FlushAsync(ct);
+                }
+                catch (Exception)
+                {
+                    // 对端已断开，放弃本连接。
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    /// <summary>record 头单独发包后、发剩余字节前的停顿，给中间设备留出"首包无域名"的判断窗口。</summary>
+    private static readonly TimeSpan ClientHelloSplitDelay = TimeSpan.FromMilliseconds(250);
 
     /// <summary>
     /// 每连接一份的请求头读取器：块状读（不再逐字节），缓冲复用，
@@ -407,7 +508,8 @@ public sealed class LocalProxy : IDisposable
     /// <summary>单向搬运；对端关闭或长时间无数据即返回。</summary>
     private async Task PumpAsync(Stream source, Stream sink, CancellationToken ct)
     {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);
+        const int BufferSize = 64 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
         try
         {
             while (!ct.IsCancellationRequested)
@@ -417,7 +519,7 @@ public sealed class LocalProxy : IDisposable
                 int read;
                 try
                 {
-                    read = await source.ReadAsync(buffer.AsMemory(), idle.Token);
+                    read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), idle.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -429,8 +531,7 @@ public sealed class LocalProxy : IDisposable
                     return;
                 }
 
-                await sink.WriteAsync(buffer.AsMemory(0, read), ct);
-                await sink.FlushAsync(ct);
+                await sink.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             }
         }
         finally
@@ -473,9 +574,7 @@ public sealed class LocalProxy : IDisposable
     private static TcpClient NewTcpClient()
     {
         var tcp = new TcpClient();
-        // GitHub 页面资源以小文件为主，16KB 收发缓冲足够；高并发时可省下每连接约 96KB 内核缓冲。
-        tcp.SendBufferSize = 16 * 1024;
-        tcp.ReceiveBufferSize = 16 * 1024;
+        tcp.NoDelay = true;
         return tcp;
     }
 

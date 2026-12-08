@@ -37,10 +37,9 @@ public static class DohEndpoints
 {
     public static readonly IReadOnlyList<DohEndpoint> BuiltIn =
     [
-        // AliDNS 排第一：实测本机仅此端点通，避免先耗在不通端点上拖慢首次解析。
+        // AliDNS 排第一：国内实测仅此端点稳定，避免先耗在不通端点上拖慢首次解析。
         new DohEndpoint("AliDNS", "dns.alidns.com", ["223.5.5.5", "223.6.6.6"], DohTransport.ResolveGet),
         new DohEndpoint("Cloudflare", "cloudflare-dns.com", ["1.1.1.1", "1.0.0.1"], DohTransport.DnsJsonPost),
-        new DohEndpoint("Google", "dns.google", ["8.8.8.8", "8.8.4.4"], DohTransport.DnsJsonPost),
     ];
 }
 

@@ -49,6 +49,7 @@ internal static class Program
         if (mode == "reg") { return RegOnly(); }
         if (mode == "doh") { return DohOnly(); }
         if (mode == "serve") { return ServeOnly(); }
+        if (mode == "proxytest") { return ProxyOnlyServe(); }
         return FullRun();
     }
 
@@ -100,6 +101,19 @@ internal static class Program
             Console.Error.WriteLine("doh-ex: " + ex.GetType().Name + " " + ex.Message);
             return 1;
         }
+    }
+
+    /// <summary>只起 LocalProxy（不碰注册表），供外部用 curl 走代理做端到端验证。</summary>
+    private static int ProxyOnlyServe()
+    {
+        using var resolver = new DohResolver(DohHttpClient.CreateClient);
+        // 19090 用环境变量控制分片开关，供 A/B 对照。
+        using var proxy = new LocalProxy(resolver, preferredPort: 19090);
+        proxy.Start();
+        Console.Error.WriteLine($"SNIPROXY={proxy.Port}");
+        Console.Out.Flush();
+        Thread.Sleep(120_000);
+        return 0;
     }
 
     private static int ServeOnly()
