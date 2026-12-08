@@ -116,144 +116,34 @@ public interface IGitRunner
     (string Output, int ExitCode) Run(params string[] args);
 }
 
-/// <summary>默认实现：调系统 git。CreateProcess + CREATE_NO_WINDOW：GUI 程序拉 console 子进程
-/// 默认会闪控制台窗口，这个标志彻底消除闪烁。</summary>
+/// <summary>默认实现：调系统 git。CreateNoWindow=true：GUI 程序拉起的 console 子进程不闪窗。</summary>
 public sealed class SystemGitRunner : IGitRunner
 {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct STARTUPINFO
-    {
-        public uint cb;
-        public IntPtr lpReserved;
-        public IntPtr lpTitle;
-        public IntPtr lpDesktop;
-        public IntPtr lpHostname;
-        public uint dwX, dwY, dwXSize, dwYHeight, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
-        public byte wShowWindow, cbReserved2;
-        public IntPtr lpReserved2;
-        public IntPtr hStdInput, hStdOutput, hStdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PROCESS_INFORMATION
-    {
-        public IntPtr hProcess;
-        public IntPtr hThread;
-        public uint dwProcessId, dwThreadId;
-    }
-
-    private const uint CREATE_NO_WINDOW = 0x08000000;
-    private const uint WAIT_TIMEOUT = 0x00000102;
-    private const int ERROR_FILE_NOT_FOUND = 2;
-    private const uint GIT_TIMEOUT_MS = 15_000;
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CreateProcessW(
-        string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
-        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles, uint dwCreationFlags, string? lpEnvironment, string? lpCurrentDirectory,
-        ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, IntPtr lpPipeAttributes, uint dwPipeSize);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseHandle(IntPtr hObject);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GetStdHandle(int nStdHandle);
-
     public (string Output, int ExitCode) Run(params string[] args)
     {
         try
         {
-            string commandLine = "git " + string.Join(' ', args.Select(Quote));
-            IntPtr readEnd = IntPtr.Zero, writeEnd = IntPtr.Zero;
-            if (!CreatePipe(out readEnd, out writeEnd, IntPtr.Zero, 4096))
+            var startInfo = new ProcessStartInfo("git")
             {
-                return (string.Empty, -1);
-            }
-
-            IntPtr stdin = GetStdHandle(-10); // STD_INPUT_HANDLE：子进程不读输入。
-            var si = new STARTUPINFO
-            {
-                cb = (uint)Marshal.SizeOf<STARTUPINFO>(),
-                hStdInput = stdin,
-                hStdOutput = writeEnd,
-                hStdError = writeEnd,
+                UseShellExecute = false,
+                CreateNoWindow = true, // CREATE_NO_WINDOW：不弹控制台窗口。
+                RedirectStandardOutput = true,
             };
-
-            PROCESS_INFORMATION pi;
-            if (!CreateProcessW(
-                    "git", commandLine, IntPtr.Zero, IntPtr.Zero, true,
-                    CREATE_NO_WINDOW, null, null, ref si, out pi))
+            foreach (string argument in args)
             {
-                bool fileNotFound = Marshal.GetLastWin32Error() == ERROR_FILE_NOT_FOUND;
-                Cleanup(readEnd, writeEnd);
-                return (string.Empty, fileNotFound ? -1 : -2); // 没装 git 或起不来：当作“原本没设”。
+                startInfo.ArgumentList.Add(argument);
             }
 
-            // 子进程接手了写端，父进程关掉自己那一份；读端留到读完再关。
-            CloseHandle(writeEnd);
-            if (stdin != IntPtr.Zero && !IsInvalidHandle(stdin))
-            {
-                CloseHandle(stdin); // GetStdHandle 取到的是新句柄，可以关；INVALID 不碰。
-            }
-            byte[] buffer = new byte[4096];
-            using var output = new MemoryStream();
-            while (ReadFile(readEnd, buffer, (uint)buffer.Length, out uint read, IntPtr.Zero) && read > 0)
-            {
-                output.Write(buffer, 0, (int)read);
-            }
-
-            uint wait = WaitForSingleObject(pi.hProcess, GIT_TIMEOUT_MS);
-            uint exitCode = 1;
-            if (wait != WAIT_TIMEOUT)
-            {
-                GetExitCodeProcess(pi.hProcess, out exitCode);
-            }
-
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            CloseHandle(readEnd);
-            return (Encoding.UTF8.GetString(output.ToArray()).Trim(), wait == WAIT_TIMEOUT ? -3 : (int)exitCode);
+            using var process = new Process { StartInfo = startInfo };
+            process.Start();
+            string output = process.StandardOutput.ReadToEnd().Trim();
+            process.WaitForExit();
+            return (output, process.ExitCode);
         }
         catch (Exception)
         {
-            return (string.Empty, -1);
+            return (string.Empty, -1); // 没装 git / 起不来：当作“原本没设”。
         }
-    }
-
-    private static bool IsInvalidHandle(IntPtr handle) => handle == IntPtr.Zero || handle.ToInt64() == -1;
-
-    private static void Cleanup(params IntPtr[] handles)
-    {
-        foreach (IntPtr handle in handles)
-        {
-            if (handle != IntPtr.Zero)
-            {
-                CloseHandle(handle);
-            }
-        }
-    }
-
-    /// <summary>含空格的参数加引号（git 代理值理论上不含空格，保险起见）。</summary>
-    private static string Quote(string argument)
-    {
-        return argument.Contains(' ') ? $"\"{argument}\"" : argument;
     }
 }
 

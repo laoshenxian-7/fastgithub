@@ -36,8 +36,29 @@ public partial class App : System.Windows.Application
         _parts.Acceleration = new AccelerationService();
         _parts.Acceleration.StateChanged += (_, _) => Dispatcher.Invoke(SyncUi);
 
-        // 崩溃兜底第三层：上次没走干净（active.json 残留）就把系统代理与 git 还原回去（后台，不卡启动）。
-        _ = Task.Run(() => _parts.Acceleration.RecoverIfStale());
+        // 崩溃兜底第三层 + 自动开启：串行执行——先还原上次残留，再决定是否自动开启。
+        // 不能并发：否则开启流程会把残留的 PAC 值当成原值备份，之后退出还原时又把 PAC
+        // 写回去，用户被留在指向死端口的状态。
+        _ = Task.Run(async () =>
+        {
+            _parts.Acceleration.RecoverIfStale();
+
+            if (_parts.Settings.RememberLastState && _parts.Settings.LastEnabled)
+            {
+                // 后台开启，别卡启动（git 进程 + 系统代理刷新都可能秒级）。
+                try
+                {
+                    await _parts.Acceleration.StartAcceleratingAsync(_parts.Settings.Port);
+                    Dispatcher.Invoke(SyncUi);
+                    Dispatcher.Invoke(SaveSettings);
+                }
+                catch (Exception)
+                {
+                    // 上次没成功关干净或端口不通时，启动仍要能进到托盘。
+                    Dispatcher.Invoke(SyncUi);
+                }
+            }
+        });
 
         // 崩溃兜底第一层：未处理异常先还原网络设置再退，绝不把 PAC 指向死端口。
         DispatcherUnhandledException += (_, e) => { _parts.Acceleration.RestoreSystemState(); e.Handled = true; Shutdown(); };
@@ -51,25 +72,6 @@ public partial class App : System.Windows.Application
         _parts.Tray.CopyGitCommandsRequested += CopyGitCommands;
 
         SyncUi();
-
-        if (_parts.Settings.RememberLastState && _parts.Settings.LastEnabled)
-        {
-            // 后台开启，别卡启动（git 进程 + 系统代理刷新都可能秒级）。
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    _parts.Acceleration.StartAccelerating(_parts.Settings.Port);
-                    Dispatcher.Invoke(SyncUi);
-                    Dispatcher.Invoke(SaveSettings);
-                }
-                catch (Exception)
-                {
-                    // 上次没成功关干净或端口不通时，启动仍要能进到托盘。
-                    Dispatcher.Invoke(SyncUi);
-                }
-            });
-        }
     }
 
     private void ToggleAcceleration()
