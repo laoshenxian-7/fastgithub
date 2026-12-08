@@ -11,6 +11,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{25D835F4
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FastGitHub.Tests", "tests\FastGitHub.Tests\FastGitHub.Tests.csproj", "{AA26D14D-A106-4A51-940F-9F5C6D2B1476}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Harness", "tests\FastGitHub.Harness\Harness.csproj", "{13BFF21E-BAB9-4B2C-B6DD-B766BF2D0CE2}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -28,9 +30,14 @@ Global
 		{AA26D14D-A106-4A51-940F-9F5C6D2B1476}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{AA26D14D-A106-4A51-940F-9F5C6D2B1476}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{AA26D14D-A106-4A51-940F-9F5C6D2B1476}.Release|Any CPU.Build.0 = Release|Any CPU
+		{13BFF21E-BAB9-4B2C-B6DD-B766BF2D0CE2}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{13BFF21E-BAB9-4B2C-B6DD-B766BF2D0CE2}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{13BFF21E-BAB9-4B2C-B6DD-B766BF2D0CE2}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{13BFF21E-BAB9-4B2C-B6DD-B766BF2D0CE2}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{A0793D94-ACA8-43B8-A6C9-299A203C38E6} = {9256FE4F-52EF-4C1F-8AB7-9654F5CFAA52}
 		{AA26D14D-A106-4A51-940F-9F5C6D2B1476} = {25D835F4-DBA3-4C20-89F8-12D9F4EB8DEA}
+		{13BFF21E-BAB9-4B2C-B6DD-B766BF2D0CE2} = {25D835F4-DBA3-4C20-89F8-12D9F4EB8DEA}
 	EndGlobalSection
 EndGlobal
