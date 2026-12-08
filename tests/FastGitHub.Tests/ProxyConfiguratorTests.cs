@@ -28,7 +28,7 @@ public sealed class ProxyConfiguratorTests
     }
 
     [Fact]
-    public void Enable_saves_original_then_points_to_local_pac()
+    public void Enable_writes_pac_to_autocfgurl_and_leaves_server_untouched()
     {
         var store = new FakeStore();
         var configurator = new ProxyConfigurator(store);
@@ -36,8 +36,9 @@ public sealed class ProxyConfiguratorTests
         configurator.Enable(18080);
 
         Assert.True(configurator.IsEnabled);
-        // 只动 Enable/Server 两条，Override 与 AutoConfigUrl 原样保留。
-        Assert.Equal(new SystemProxyState(1, "http://127.0.0.1:18080/proxy.pac", Original.Override, Original.AutoConfigUrl), store.Current);
+        // PAC 只进 AutoConfigUrl（自动代理脚本专用字段）；ProxyServer 原样保留。
+        // 把 PAC URL 写进 ProxyServer 会被浏览器当代理地址解析，所有网页都打不开。
+        Assert.Equal(new SystemProxyState(0, Original.Server, Original.Override, "http://127.0.0.1:18080/proxy.pac"), store.Current);
     }
 
     [Fact]
@@ -68,19 +69,19 @@ public sealed class ProxyConfiguratorTests
     }
 
     [Fact]
-    public void Restore_does_not_touch_registry_when_someone_else_changed_server()
+    public void Restore_does_not_touch_registry_when_someone_else_changed_autocfgurl()
     {
         var store = new FakeStore();
         var configurator = new ProxyConfigurator(store);
         configurator.Enable(18080);
 
-        // 别的程序把 ProxyServer 改成别家代理了——必须不动注册表，只清自身状态。
-        store.Current = new SystemProxyState(1, "http://some-other-proxy:8080", "x", "y");
+        // 别的程序把自动代理脚本换成别家的了——必须不动注册表，只清自身状态。
+        store.Current = new SystemProxyState(0, "127.0.0.1:7890", "x", "http://clash.pac");
 
         configurator.Restore();
 
         Assert.False(configurator.IsEnabled);
-        Assert.Equal("http://some-other-proxy:8080", store.Current.Server);
+        Assert.Equal("http://clash.pac", store.Current.AutoConfigUrl);
         Assert.Single(store.Writes); // 只有 Enable 那次写。
     }
 
@@ -254,14 +255,14 @@ public sealed class ActiveStateFileTests : IDisposable
     }
 
     [Fact]
-    public void RestoreProxy_gives_back_the_backup_when_we_still_own_the_server()
+    public void RestoreProxy_gives_back_the_backup_when_we_still_own_the_autocfgurl()
     {
         var original = new SystemProxyState(0, "http://old-proxy:3128", "localhost", "http://old.pac");
         var file = new ActiveStateFile(_path);
         file.Write(18080, original, "", "");
         ActiveState state = file.TryRead()!;
 
-        var store = new FakeStore(new SystemProxyState(1, "http://127.0.0.1:18080/proxy.pac", "localhost", "http://old.pac"));
+        var store = new FakeStore(new SystemProxyState(0, "http://old-proxy:3128", "localhost", "http://127.0.0.1:18080/proxy.pac"));
         state.RestoreProxy(store);
 
         Assert.Equal(original, store.Current);
@@ -269,18 +270,18 @@ public sealed class ActiveStateFileTests : IDisposable
     }
 
     [Fact]
-    public void RestoreProxy_leaves_alien_proxy_untouched()
+    public void RestoreProxy_leaves_alien_autocfgurl_untouched()
     {
         var original = new SystemProxyState(0, "http://old-proxy:3128", "", "");
         var file = new ActiveStateFile(_path);
         file.Write(18080, original, "", "");
         ActiveState state = file.TryRead()!;
 
-        // 别的程序已经占上了代理——绝不覆盖。
-        var store = new FakeStore(new SystemProxyState(1, "http://clash:7890", "", ""));
+        // 别的程序已经占上了自动代理脚本——绝不覆盖。
+        var store = new FakeStore(new SystemProxyState(0, "", "", "http://clash.pac"));
         state.RestoreProxy(store);
 
-        Assert.Equal("http://clash:7890", store.Current.Server);
+        Assert.Equal("http://clash.pac", store.Current.AutoConfigUrl);
         Assert.Equal(0, store.NotifyCount);
     }
 }

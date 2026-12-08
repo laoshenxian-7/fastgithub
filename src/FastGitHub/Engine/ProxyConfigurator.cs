@@ -1,12 +1,13 @@
 using System.Diagnostics;
 using System.IO;
-using System.Text.Json;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 using Microsoft.Win32;
 
 namespace FastGitHub.Engine;
 
-/// <summary>系统代理的完整用户级取值；Override/AutoConfigUrl 空串表示该值原本未设置。</summary>
+/// <summary>系统代理的完整用户级取值；PAC 只写 AutoConfigUrl，ProxyEnable 为 0（PAC 模式）。</summary>
 public sealed record SystemProxyState(int Enable, string Server, string Override, string AutoConfigUrl);
 
 /// <summary>系统代理读写口；实现只允许落在当前用户范围内（HKCU）。</summary>
@@ -59,8 +60,8 @@ public sealed class RegistryProxyStore : ISystemProxyStore
 }
 
 /// <summary>
-/// 一键把当前用户的系统代理指到本地 PAC 分流脚本，并可恢复成原值。
-/// 只动 ProxyEnable/ProxyServer 两条（还原前判归属），ProxyOverride 与 AutoConfigUrl 原样备份不动。
+/// 一键把当前用户的系统代理切到本地 PAC 分流脚本（写 AutoConfigUrl），并可恢复成原值。
+/// 只动 AutoConfigUrl 一条（还原前判归属），ProxyServer/ProxyOverride 原样备份原样写回，别人设的代理不碰。
 /// </summary>
 public sealed class ProxyConfigurator
 {
@@ -81,17 +82,18 @@ public sealed class ProxyConfigurator
     public void Enable(int port)
     {
         _original ??= _store.Read();
-        // PAC 分流：GitHub 域名走本程序加速，其余流量直连。
         _pacUrl = $"http://127.0.0.1:{port}/proxy.pac";
-        _store.Write(new SystemProxyState(1, _pacUrl, _original.Override, _original.AutoConfigUrl));
+        // PAC 只写 AutoConfigUrl（自动代理脚本专用字段）；ProxyServer 保持原值不动。
+        // 把 PAC URL 写进 ProxyServer 会让浏览器把它当代理地址解析，所有网页都打不开。
+        _store.Write(new SystemProxyState(0, _original.Server, _original.Override, _pacUrl));
         _store.NotifySettingsChanged();
         IsEnabled = true;
     }
 
     public void Restore()
     {
-        // 没写过，或 ProxyServer 已被别人改过——不动注册表，只清自身状态。
-        if (_original is null || !string.Equals(_store.Read().Server, _pacUrl, StringComparison.OrdinalIgnoreCase))
+        // 没写过，或 AutoConfigUrl 已被别人改过——不动注册表，只清自身状态。
+        if (_original is null || !string.Equals(_store.Read().AutoConfigUrl, _pacUrl, StringComparison.OrdinalIgnoreCase))
         {
             _original = null;
             _pacUrl = null;
@@ -114,32 +116,144 @@ public interface IGitRunner
     (string Output, int ExitCode) Run(params string[] args);
 }
 
-/// <summary>默认实现：调系统 git。</summary>
+/// <summary>默认实现：调系统 git。CreateProcess + CREATE_NO_WINDOW：GUI 程序拉 console 子进程
+/// 默认会闪控制台窗口，这个标志彻底消除闪烁。</summary>
 public sealed class SystemGitRunner : IGitRunner
 {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO
+    {
+        public uint cb;
+        public IntPtr lpReserved;
+        public IntPtr lpTitle;
+        public IntPtr lpDesktop;
+        public IntPtr lpHostname;
+        public uint dwX, dwY, dwXSize, dwYHeight, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public byte wShowWindow, cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId, dwThreadId;
+    }
+
+    private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const uint WAIT_TIMEOUT = 0x00000102;
+    private const int ERROR_FILE_NOT_FOUND = 2;
+    private const uint GIT_TIMEOUT_MS = 15_000;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles, uint dwCreationFlags, string? lpEnvironment, string? lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, IntPtr lpPipeAttributes, uint dwPipeSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
     public (string Output, int ExitCode) Run(params string[] args)
     {
         try
         {
-            var startInfo = new ProcessStartInfo("git")
+            string commandLine = "git " + string.Join(' ', args.Select(Quote));
+            IntPtr readEnd = IntPtr.Zero, writeEnd = IntPtr.Zero;
+            if (!CreatePipe(out readEnd, out writeEnd, IntPtr.Zero, 4096))
             {
-                RedirectStandardOutput = true,
-                UseShellExecute = false,
-            };
-            foreach (string argument in args)
-            {
-                startInfo.ArgumentList.Add(argument);
+                return (string.Empty, -1);
             }
-            using var process = new Process { StartInfo = startInfo };
-            process.Start();
-            string output = process.StandardOutput.ReadToEnd().Trim();
-            process.WaitForExit();
-            return (output, process.ExitCode);
+
+            IntPtr stdin = GetStdHandle(-10); // STD_INPUT_HANDLE：子进程不读输入。
+            var si = new STARTUPINFO
+            {
+                cb = (uint)Marshal.SizeOf<STARTUPINFO>(),
+                hStdInput = stdin,
+                hStdOutput = writeEnd,
+                hStdError = writeEnd,
+            };
+
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(
+                    "git", commandLine, IntPtr.Zero, IntPtr.Zero, true,
+                    CREATE_NO_WINDOW, null, null, ref si, out pi))
+            {
+                bool fileNotFound = Marshal.GetLastWin32Error() == ERROR_FILE_NOT_FOUND;
+                Cleanup(readEnd, writeEnd);
+                return (string.Empty, fileNotFound ? -1 : -2); // 没装 git 或起不来：当作“原本没设”。
+            }
+
+            // 子进程接手了写端，父进程关掉自己那一份；读端留到读完再关。
+            CloseHandle(writeEnd);
+            if (stdin != IntPtr.Zero && !IsInvalidHandle(stdin))
+            {
+                CloseHandle(stdin); // GetStdHandle 取到的是新句柄，可以关；INVALID 不碰。
+            }
+            byte[] buffer = new byte[4096];
+            using var output = new MemoryStream();
+            while (ReadFile(readEnd, buffer, (uint)buffer.Length, out uint read, IntPtr.Zero) && read > 0)
+            {
+                output.Write(buffer, 0, (int)read);
+            }
+
+            uint wait = WaitForSingleObject(pi.hProcess, GIT_TIMEOUT_MS);
+            uint exitCode = 1;
+            if (wait != WAIT_TIMEOUT)
+            {
+                GetExitCodeProcess(pi.hProcess, out exitCode);
+            }
+
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseHandle(readEnd);
+            return (Encoding.UTF8.GetString(output.ToArray()).Trim(), wait == WAIT_TIMEOUT ? -3 : (int)exitCode);
         }
         catch (Exception)
         {
-            return (string.Empty, -1); // 没装 git / 起不来：当作“原本没设”。
+            return (string.Empty, -1);
         }
+    }
+
+    private static bool IsInvalidHandle(IntPtr handle) => handle == IntPtr.Zero || handle.ToInt64() == -1;
+
+    private static void Cleanup(params IntPtr[] handles)
+    {
+        foreach (IntPtr handle in handles)
+        {
+            if (handle != IntPtr.Zero)
+            {
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    /// <summary>含空格的参数加引号（git 代理值理论上不含空格，保险起见）。</summary>
+    private static string Quote(string argument)
+    {
+        return argument.Contains(' ') ? $"\"{argument}\"" : argument;
     }
 }
 
@@ -290,10 +404,10 @@ public sealed class ActiveState
 
     public string GitHttps { get; set; } = string.Empty;
 
-    /// <summary>用载荷还原系统代理；当前 ProxyServer 不是我们写的 PAC 时不动注册表。</summary>
+    /// <summary>用载荷还原系统代理；当前 AutoConfigUrl 不是我们写的 PAC 时不动注册表。</summary>
     public void RestoreProxy(ISystemProxyStore store)
     {
-        if (!string.Equals(store.Read().Server, $"http://127.0.0.1:{Port}/proxy.pac", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(store.Read().AutoConfigUrl, $"http://127.0.0.1:{Port}/proxy.pac", StringComparison.OrdinalIgnoreCase))
         {
             return; // 已被别的程序接管，不覆盖别人的设置。
         }
