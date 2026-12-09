@@ -382,18 +382,28 @@ public sealed class LocalProxy : IDisposable
         using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task toUpstream = PumpAsync(clientStream, upstreamStream, pumpCts.Token);
         Task toClient = PumpAsync(upstreamStream, clientStream, pumpCts.Token);
-        Task done = await Task.WhenAny(toUpstream, toClient);
-        if (done.IsFaulted)
+        try
         {
-            // 某方向异常退出：立即取消另一方向并等它收尾。
-            pumpCts.Cancel();
-            await Task.WhenAll(toUpstream, toClient);
+            Task done = await Task.WhenAny(toUpstream, toClient);
+            if (done.IsFaulted)
+            {
+                // 某方向异常退出：立即取消另一方向并等它收尾。
+                pumpCts.Cancel();
+                await Task.WhenAll(toUpstream, toClient);
+            }
+            else
+            {
+                // 某方向正常 EOF（读返回 0，半关闭）：不立刻掐断另一方向，
+                // 让它把对方剩余的数据送完——它自带空闲超时兜底，不会永久挂住。
+                await Task.WhenAll(toUpstream, toClient);
+            }
         }
-        else
+        catch (OperationCanceledException)
         {
-            // 某方向正常 EOF（读返回 0，半关闭）：不立刻掐断另一方向，
-            // 让它把对方剩余的数据送完——它自带空闲超时兜底，不会永久挂住。
-            await Task.WhenAll(toUpstream, toClient);
+            // 空闲超时/我们主动取消收尾产生的读写失败是清理副作用，不是访问失败——
+            // 吞掉不冒泡到 HandleAsync（否则日志会记成 FAILED：那 10 条
+            // "你的主机中的软件中止了一个已建立的连接"就是我们自己拆隧道拆出来的）。
+            // 上游真死的 IOException/SocketException 不受影响，照旧记日志。
         }
     }
     /// <summary>
