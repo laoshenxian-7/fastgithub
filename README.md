@@ -41,7 +41,7 @@ Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（�
 
 | 目录 | 大小 | 适用场景 |
 |---|---|---|
-| `publish-v2/FastGitHub.exe` | ~154 MB | **self-contained 单文件**：.NET 运行时 + WPF 原生 DLL 全嵌 exe。拷到任何 Win11 x64 双击就跑，**无需安装任何东西**。适合分发给没装 .NET 的机器。 |
+| `publish/FastGitHub.exe` | ~154 MB | **self-contained 单文件**：.NET 运行时 + WPF 原生 DLL 全嵌 exe。拷到任何 Win11 x64 双击就跑，**无需安装任何东西**。适合分发给没装 .NET 的机器。 |
 | `publish-fdd/FastGitHub.exe` | ~239 KB | **框架依赖版**：不嵌运行时，体积缩 680 倍。但目标机器**必须已装 .NET 8 桌面运行时**，否则报 "You must install .NET"。适合内网统一装了 .NET 的机器。 |
 
 > 154 MB 里 99.8% 是 .NET 运行时本身，程序代码只有几百 KB。关 ReadyToRun、砍全球化数据等变体实测均无体积变化——self-contained 的下限就是这么大。
@@ -61,8 +61,8 @@ Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（�
 /d/workPrograms/dotnet/dotnet.exe test tests/FastGitHub.Tests/FastGitHub.Tests.csproj -c Release --nologo
 
 # 打包 self-contained 单文件（日常用）
-rm -rf src/FastGitHub/bin src/FastGitHub/obj publish-v2
-/d/workPrograms/dotnet/dotnet.exe publish src/FastGitHub/FastGitHub.csproj -c Release -r win-x64 -o publish-v2 -p:PublishSingleFile=true --nologo
+rm -rf src/FastGitHub/bin src/FastGitHub/obj
+/d/workPrograms/dotnet/dotnet.exe publish src/FastGitHub/FastGitHub.csproj -c Release -r win-x64 -o publish -p:PublishSingleFile=true --nologo
 
 # 打包框架依赖版（目标机器已有 .NET 时用）
 rm -rf src/FastGitHub/bin src/FastGitHub/obj publish-fdd
