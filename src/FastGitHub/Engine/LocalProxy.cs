@@ -246,7 +246,16 @@ public sealed class LocalProxy : IDisposable
             (upstream, connectedIp) = await ConnectUpstreamAsync([preferred], port, ct);
         }
 
-        // 系统 DNS 优先（快），连不通再用 DoH 兑底（绕过污染）。
+        // 主站：池候选（实测质量排序）提到系统 DNS 之前——系统 DNS 常给出
+        // "能连但跑不动"的慢 IP（TCP 一通就被信任是之前冷启动卡 20s+ 的根因），
+        // 参照 FastGithub：永远从测速排序的候选里选，DNS 答案只补充候选池。
+        // 仅主站生效——子域名（raw. 等）是另一套 IP 段，套主站池会连错服务。
+        if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
+        {
+            (upstream, connectedIp) = await ConnectUpstreamAsync(_ipPool.GetCandidates(), port, ct);
+        }
+
+        // 系统 DNS 优先（快），池候选全连不通时才用。
         IReadOnlyList<string> ips = Array.Empty<string>();
         if (upstream is null)
         {
@@ -277,14 +286,6 @@ public sealed class LocalProxy : IDisposable
             {
                 // DoH 也失败，继续兜底。
             }
-        }
-
-        if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
-        {
-            // DNS 和 DoH 给出的 IP 都连不通时（常见于 DNS 被污染成唯一不可用地址），
-            // 从 GitHub 官方 IP 段候选池里逐个试，找到能连的并记住，供后续复用。
-            // 仅主站用池——子域名（raw. 等）是另一套 IP 段，套主站池会连错服务。
-            (upstream, connectedIp) = await ConnectUpstreamAsync(_ipPool.GetCandidates(), port, ct);
         }
 
         if (upstream is null)
