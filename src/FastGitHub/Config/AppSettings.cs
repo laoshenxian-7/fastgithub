@@ -38,7 +38,22 @@ public sealed class SettingsStore
     public void Save(AppSettings settings, string? path = null)
     {
         string file = path ?? DefaultFilePath;
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        File.WriteAllText(file, JsonSerializer.Serialize(settings, Options));
+        AtomicWrite(file, JsonSerializer.Serialize(settings, Options));
+    }
+
+    /// <summary>原子写入：先写临时文件再替换目标，避免中途被杀留下截断的 JSON。</summary>
+    private static void AtomicWrite(string path, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, content);
+        if (File.Exists(path))
+        {
+            File.Replace(tmp, path, null);
+        }
+        else
+        {
+            File.Move(tmp, path);
+        }
     }
 }

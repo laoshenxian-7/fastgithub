@@ -8,3 +8,4 @@ TestResults/
 *.binlog
 publish2/
 publish-fdd/
+.alma-snapshots

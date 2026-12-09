@@ -80,13 +80,33 @@ public sealed class ProxyConfigurator
 
     public void Enable(int port)
     {
-        _original ??= _store.Read();
+        SystemProxyState current = _store.Read();
+        // 残留自家 PAC（active.json 丢失但注册表还指着自己）按空值处理，不当作用户原值备份，
+        // 否则 Restore 会把自家 PAC 原样写回，用户被留在指向死端口的状态。
+        if (IsOwnPac(current.AutoConfigUrl))
+        {
+            current = current with { AutoConfigUrl = string.Empty };
+        }
+        _original = current;
         _pacUrl = $"http://127.0.0.1:{port}/proxy.pac";
         // PAC 只写 AutoConfigUrl（自动代理脚本专用字段）；ProxyServer 保持原值不动。
         // 把 PAC URL 写进 ProxyServer 会让浏览器把它当代理地址解析，所有网页都打不开。
         _store.Write(new SystemProxyState(0, _original.Server, _original.Override, _pacUrl));
         _store.NotifySettingsChanged();
         IsEnabled = true;
+    }
+
+    /// <summary>判断自动代理脚本是否为本程序自家 PAC（127.0.0.1 + /proxy.pac）。</summary>
+    private static bool IsOwnPac(string? autoConfigUrl)
+    {
+        if (string.IsNullOrEmpty(autoConfigUrl))
+        {
+            return false;
+        }
+
+        return Uri.TryCreate(autoConfigUrl, UriKind.Absolute, out Uri? uri)
+            && string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            && uri.AbsolutePath.Equals("/proxy.pac", StringComparison.OrdinalIgnoreCase);
     }
 
     public void Restore()
@@ -125,13 +145,28 @@ public sealed class ActiveStateFile
 
     public void Write(int port, SystemProxyState proxyBackup)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var state = new ActiveState
         {
             Port = port,
             Proxy = proxyBackup,
         };
-        File.WriteAllText(_path, JsonSerializer.Serialize(state, Options));
+        AtomicWrite(_path, JsonSerializer.Serialize(state, Options));
+    }
+
+    /// <summary>原子写入：先写临时文件再替换目标，避免中途被杀留下截断的 JSON。</summary>
+    private static void AtomicWrite(string path, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, content);
+        if (File.Exists(path))
+        {
+            File.Replace(tmp, path, null);
+        }
+        else
+        {
+            File.Move(tmp, path);
+        }
     }
 
     private static readonly JsonSerializerOptions Options = new()

@@ -169,7 +169,7 @@ public sealed class LocalProxy : IDisposable
                     return;
                 }
 
-                await RelayAsync(owned.GetStream(), host, port, null, null, ct);
+                await RelayAsync(owned.GetStream(), host, port, null, null, head.LeftoverBytes, ct);
             }
             else
             {
@@ -190,7 +190,7 @@ public sealed class LocalProxy : IDisposable
 
                 int plainPort = uri.Port < 0 ? (uri.Scheme == "https" ? 443 : 80) : uri.Port;
                 string originLine = $"{parts[0]} {uri.PathAndQuery} {parts[2]}";
-                await RelayAsync(owned.GetStream(), uri.Host, plainPort, headers, originLine, ct);
+                await RelayAsync(owned.GetStream(), uri.Host, plainPort, headers, originLine, head.LeftoverBytes, ct);
             }
         }
         catch (Exception)
@@ -215,6 +215,7 @@ public sealed class LocalProxy : IDisposable
         int port,
         List<string>? headers,
         string? originRequestLine,
+        ReadOnlyMemory<byte> leftover,
         CancellationToken ct)
     {
         bool isMainSite = string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase);
@@ -323,6 +324,15 @@ public sealed class LocalProxy : IDisposable
             await WriteRawAsync(upstreamStream, builder.ToString());
         }
 
+        // 头读取阶段顺带读到的剩余字节（POST body / CONNECT 后的 TLS ClientHello）必须原样
+        // 转发给上游：块状读已把它们收进缓冲，丢弃即截断请求或拆包 TLS 握手。
+        // 不做分片/重组，字节原样写出，证书校验与 TLS 指纹保持干净。
+        if (leftover.Length > 0)
+        {
+            await upstreamStream.WriteAsync(leftover, ct).ConfigureAwait(false);
+            await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
+        }
+
         using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task toUpstream = PumpAsync(clientStream, upstreamStream, pumpCts.Token);
         Task toClient = PumpAsync(upstreamStream, clientStream, pumpCts.Token);
@@ -360,6 +370,12 @@ public sealed class LocalProxy : IDisposable
         {
             ArrayPool<byte>.Shared.Return(_buffer);
         }
+
+        /// <summary>
+        /// 头读完后缓冲里剩余未消费的字节（POST body / CONNECT 后的 TLS ClientHello）。
+        /// 块状读会把它们一并读进缓冲，必须原样转发给上游，否则请求被截断、TLS 握手被拆包。
+        /// </summary>
+        public ReadOnlyMemory<byte> LeftoverBytes => _buffer.AsMemory(_consumed, _length - _consumed);
 
         public async Task<(string? RequestLine, List<string> Headers, bool HeadTooLarge)> ReadRequestHeadAsync()
         {
@@ -410,7 +426,8 @@ public sealed class LocalProxy : IDisposable
 
                 if (found >= 0)
                 {
-                    int end = _buffer[found - 1] == (byte)'\r' ? found - 1 : found;
+                    // found==0（首字节即 \n）时不能回看 _buffer[-1]，否则越界。
+                    int end = found > 0 && _buffer[found - 1] == (byte)'\r' ? found - 1 : found;
                     string line = Encoding.Latin1.GetString(_buffer, _lineStart, end - _lineStart);
                     _consumed = found + 1;
                     return line;
@@ -571,7 +588,11 @@ function FindProxyForURL(url, host) {
     /// <summary>系统 DNS 解析（快路径优先），只取有效的公网 IPv4。</summary>
     private static async Task<IReadOnlyList<string>> SystemDnsResolveAsync(string host, CancellationToken ct)
     {
-        IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct);
+        // 系统 DNS 不自带超时：坏 DNS 会每次干等 5-15s。给一个独立 1.5s 超时，
+        // 超时直接抛给调用方落到 DoH，不拖慢主链路。
+        using var dnsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        dnsCts.CancelAfter(TimeSpan.FromSeconds(1.5));
+        IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, dnsCts.Token);
         var valid = new List<string>();
         foreach (var a in addresses)
         {

@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace FastGitHub.Shell;
@@ -95,6 +96,20 @@ public sealed class TrayIcon : IDisposable
             g.DrawLines(pen, arrow);
         }
 
-        return Icon.FromHandle(bitmap.GetHicon());
+        // Icon.FromHandle 不拥有 HICON：Dispose 不会销毁它，主窗口每次重建都会泄漏一个句柄。
+        // 先克隆出拥有自有句柄的 Icon，再销毁原始 HICON，杜绝泄漏。
+        IntPtr hicon = bitmap.GetHicon();
+        try
+        {
+            using var temp = Icon.FromHandle(hicon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hicon);
+        }
     }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 }

@@ -65,6 +65,7 @@ public partial class MainWindow : Window
 
         // 开关流水线放线程池（git 进程、系统代理刷新都可能秒级），点完立刻有响应。
         ToggleSwitch.Content = turningOn ? "正在开启…" : "正在关闭…";
+        ToggleSwitch.IsEnabled = false; // 操作期间禁用开关，防止连点触发互斥丢弃/重复操作。
         _ = Task.Run(async () =>
         {
             Exception? error = null;
@@ -86,26 +87,21 @@ public partial class MainWindow : Window
 
             System.Windows.Application.Current.Dispatcher.Invoke(() =>
             {
-                _syncing = true;
                 try
                 {
+                    // 成功/失败都按服务实际状态同步：失败时服务已回滚到真实状态，
+                    // SyncFromService 据此区分开/关失败，不再硬编码相反状态。
+                    SyncFromService();
                     if (error is not null)
                     {
-                        ToggleSwitch.IsChecked = false;
-                        ToggleSwitch.Content = "开启加速";
-                        StatusText.Text = "未加速";
                         LastProbeText.Text = error.Message;
-                    }
-                    else
-                    {
-                        SyncFromService();
                     }
 
                     SaveSettings();
                 }
                 finally
                 {
-                    _syncing = false;
+                    ToggleSwitch.IsEnabled = true;
                 }
             });
         });

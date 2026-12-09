@@ -19,7 +19,9 @@ public static class DohHttpClient
             // DoH 请求必须直连解析服务，绝不能走系统代理（加速开启时系统代理就是本程序自己）。
             UseProxy = false,
             AutomaticDecompression = System.Net.DecompressionMethods.None,
-            PooledConnectionLifetime = Timeout,
+            // 连接池寿命设分钟级：3s 等于每次查询都重建握手，池形同虚设。
+            // 建连超时由 ConnectTimeout 单独兜底，池寿命只决定复用多久。
+            PooledConnectionLifetime = TimeSpan.FromMinutes(3),
             SslOptions =
             {
                 TargetHost = target.Endpoint.Host,

@@ -57,6 +57,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
     private const int MaxCacheEntries = 512;
     private readonly Dictionary<string, (IReadOnlyList<string> Ips, DateTime ExpiresUtc)> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _failedUntilUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _lastFailureDetail = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<DohTarget, HttpClient> _clients = new();
     private readonly object _gate = new();
 
@@ -107,13 +108,14 @@ public sealed class DohResolver : IDnsLookup, IDisposable
             }
 
             bool allTargetsFailed = false;
+            var endpointFailures = new List<string>();
             foreach (var target in Targets(endpoint))
             {
                 ct.ThrowIfCancellationRequested();
                 try
                 {
                     var http = GetOrCreateClient(target);
-                    var (ips, ttlSeconds) = await QueryAsync(http, target, name).ConfigureAwait(false);
+                    var (ips, ttlSeconds) = await QueryAsync(http, target, name, ct).ConfigureAwait(false);
                     if (ips.Count > 0)
                     {
                         Cache(name, ips, ttlSeconds);
@@ -121,7 +123,8 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                         return ips;
                     }
 
-                    failures.Add($"{endpoint.Name}/{target.Target} 没有返回 A 记录");
+                    endpointFailures.Add($"{endpoint.Name}/{target.Target} 没有返回 A 记录");
+                    allTargetsFailed = true;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -129,19 +132,26 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                 }
                 catch (Exception ex)
                 {
-                    failures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
+                    endpointFailures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
                     allTargetsFailed = true;
                 }
             }
 
+            failures.AddRange(endpointFailures);
             if (allTargetsFailed)
             {
                 MarkFailed(endpoint.Name);
                 MoveToBack(endpoint.Name);
+                // 记下本次失败详情：冷却期内端点被跳过，回填它避免异常详情为空。
+                RememberLastFailure(endpoint.Name, string.Join("；", endpointFailures));
             }
         }
 
-        throw new DohResolveException(name, string.Join("；", failures));
+        // 冷却期内所有端点被跳过、failures 为空时，回填上次失败详情，避免抛出空信息。
+        string detail = failures.Count > 0
+            ? string.Join("；", failures)
+            : LastFailureDetail(order);
+        throw new DohResolveException(name, detail);
     }
 
     /// <summary>成功的端点前移、全失败的端点后移——下次解析优先试最近好使的。</summary>
@@ -200,7 +210,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
     }
 
     private static async Task<(IReadOnlyList<string> Ips, int MinTtlSeconds)> QueryAsync(
-        HttpClient http, DohTarget target, string name)
+        HttpClient http, DohTarget target, string name, CancellationToken ct)
     {
         string url = target.Endpoint.Transport switch
         {
@@ -224,13 +234,13 @@ public sealed class DohResolver : IDnsLookup, IDisposable
             request.Headers.Host = target.Endpoint.Host;
         }
 
-        using var response = await http.SendAsync(request).ConfigureAwait(false);
+        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             throw new HttpRequestException($"解析服务返回 {(int)response.StatusCode}");
         }
 
-        string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(body);
         if (!doc.RootElement.TryGetProperty("Answer", out var answer) || answer.ValueKind != JsonValueKind.Array)
         {
@@ -279,6 +289,24 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         lock (_gate)
         {
             return _failedUntilUtc.TryGetValue(endpointName, out var until) && until > DateTime.UtcNow;
+        }
+    }
+
+    private void RememberLastFailure(string endpointName, string detail)
+    {
+        lock (_gate)
+        {
+            _lastFailureDetail[endpointName] = detail;
+        }
+    }
+
+    private string LastFailureDetail(IReadOnlyList<DohEndpoint> order)
+    {
+        lock (_gate)
+        {
+            return string.Join("；", order
+                .Where(e => _lastFailureDetail.TryGetValue(e.Name, out _))
+                .Select(e => _lastFailureDetail[e.Name]));
         }
     }
 

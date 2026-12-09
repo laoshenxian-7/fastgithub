@@ -141,6 +141,66 @@ public sealed class LocalProxyTests : IAsyncLifetime
         Assert.Contains("\r\n\r\nok", rest);
     }
 
+    /// <summary>
+    /// 回归 P2-1：头与 body 同一段发出时，块状读会把 body 一并读进缓冲，
+    /// 必须原样转发给上游，否则 POST body 被静默截断。
+    /// </summary>
+    [Fact]
+    public async Task Plain_http_request_forwards_body_read_in_same_segment()
+    {
+        using var target = _target!;
+        int targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
+        // body 带尾随 \n，便于服务端用 ReadLineAsync 读到；Content-Length 与之一致。
+        string body = "hello-world\n";
+        _ = Task.Run(async () =>
+        {
+            using var accepted = await target.AcceptTcpClientAsync();
+            using var reader = new StreamReader(accepted.GetStream(), Encoding.ASCII);
+            _ = await reader.ReadLineAsync(); // 请求行
+            while (true)
+            {
+                string? line = await reader.ReadLineAsync();
+                if (line is null || line.Length == 0)
+                {
+                    break;
+                }
+            }
+
+            string echoed = (await reader.ReadLineAsync())!;
+            byte[] resp = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}");
+            await accepted.GetStream().WriteAsync(resp);
+        });
+
+        using var proxy = new LocalProxy(new FixedDns(_targetIp!), preferredPort: 0);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        // 头 + body 同一段发出，确保块状读把 body 一并读进缓冲。
+        string request =
+            $"POST http://127.0.0.1:{targetPort}/path HTTP/1.1\r\n" +
+            $"Host: 127.0.0.1\r\n" +
+            $"Content-Length: {body.Length}\r\n" +
+            "\r\n" +
+            body;
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(request));
+
+        using var reader = new StreamReader(stream, Encoding.ASCII);
+        string? statusLine = await reader.ReadLineAsync();
+        Assert.Contains("200 OK", statusLine);
+        while (true)
+        {
+            string? line = await reader.ReadLineAsync();
+            if (line is null || line.Length == 0)
+            {
+                break;
+            }
+        }
+
+        string echoed = await reader.ReadToEndAsync();
+        Assert.Equal(body, echoed); // body 没被截断。
+    }
+
     [Fact]
     public async Task Start_increments_port_when_preferred_is_occupied()
     {

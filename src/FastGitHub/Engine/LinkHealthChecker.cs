@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace FastGitHub.Engine;
@@ -22,6 +23,7 @@ public sealed class LinkHealthChecker : IDisposable
     private readonly GitHubIpPool _ipPool;
     private readonly TimeSpan _tcpTimeout;
     private readonly TimeSpan _tlsTimeout;
+    private readonly TimeSpan _httpTimeout;
     private readonly Func<bool> _isBusy;
     private readonly int _perCycle;
     private readonly object _gate = new();
@@ -34,18 +36,21 @@ public sealed class LinkHealthChecker : IDisposable
     /// <param name="isBusy">有活跃隧道时返回 true，体检让路。</param>
     /// <param name="tcpTimeout">TCP 连接超时。</param>
     /// <param name="tlsTimeout">TLS 握手超时。</param>
+    /// <param name="httpTimeout">HTTP 层（发 GET + 读状态行）超时。</param>
     /// <param name="perCycle">每轮体检的 IP 数（轮换覆盖全池）。</param>
     public LinkHealthChecker(
         GitHubIpPool ipPool,
         Func<bool>? isBusy = null,
         TimeSpan? tcpTimeout = null,
         TimeSpan? tlsTimeout = null,
-        int perCycle = 3)
+        int perCycle = 3,
+        TimeSpan? httpTimeout = null)
     {
         _ipPool = ipPool ?? throw new ArgumentNullException(nameof(ipPool));
         _isBusy = isBusy ?? (() => false);
         _tcpTimeout = tcpTimeout ?? TimeSpan.FromSeconds(1.5);
         _tlsTimeout = tlsTimeout ?? TimeSpan.FromSeconds(3);
+        _httpTimeout = httpTimeout ?? TimeSpan.FromSeconds(3);
         _perCycle = Math.Max(1, perCycle);
     }
 
@@ -119,11 +124,12 @@ public sealed class LinkHealthChecker : IDisposable
         var stopwatch = Stopwatch.StartNew();
         using var tcp = new TcpClient();
         tcp.NoDelay = true;
-        using var cts = new CancellationTokenSource();
+        // TCP 阶段独立超时，与 TLS/HTTP 各自独立，互不拖累。
+        using var tcpCts = new CancellationTokenSource();
+        tcpCts.CancelAfter(_tcpTimeout);
         try
         {
-            cts.CancelAfter(_tcpTimeout);
-            await tcp.ConnectAsync(address, ProbePort, cts.Token).ConfigureAwait(false);
+            await tcp.ConnectAsync(address, ProbePort, tcpCts.Token).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -133,18 +139,44 @@ public sealed class LinkHealthChecker : IDisposable
 
         // 默认校验证书（targetHost=github.com）：证书不对的 IP 直接判不可用。
         using var ssl = new SslStream(tcp.GetStream(), false);
+        // TLS 握手必须可取消：用带 CancellationToken 的重载，否则慢握手会挂住、
+        // 令牌取消也无效，体检循环停摆。
+        using var tlsCts = new CancellationTokenSource();
+        tlsCts.CancelAfter(_tlsTimeout);
         try
         {
-            cts.CancelAfter(_tlsTimeout);
-            await ssl.AuthenticateAsClientAsync(
-                ProbeHost, null, SslProtocols.Tls12 | SslProtocols.Tls13, false).ConfigureAwait(false);
+            var options = new SslClientAuthenticationOptions
+            {
+                TargetHost = ProbeHost,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            };
+            await ssl.AuthenticateAsClientAsync(options, tlsCts.Token).ConfigureAwait(false);
 
             // HTTP 层确认：GET / 要拿到 2xx/3xx（Pages CDN 会握手成功但回 404，必须排除）。
             byte[] request = "GET / HTTP/1.1\r\nHost: github.com\r\nUser-Agent: FastGitHub-Probe\r\nConnection: close\r\n\r\n"u8.ToArray();
-            await ssl.WriteAsync(request.AsMemory(), cts.Token).ConfigureAwait(false);
+            using var httpCts = new CancellationTokenSource();
+            httpCts.CancelAfter(_httpTimeout);
+            await ssl.WriteAsync(request.AsMemory(), httpCts.Token).ConfigureAwait(false);
 
+            // 单次 ReadAsync 不保证读满状态行或读到 \r\n，拆包会误判；循环读到出现 \r\n 或超时。
             var head = new byte[64];
-            int read = await ssl.ReadAsync(head.AsMemory(0, head.Length), cts.Token).ConfigureAwait(false);
+            int read = 0;
+            while (read < head.Length)
+            {
+                int n = await ssl.ReadAsync(head.AsMemory(read, head.Length - read), httpCts.Token).ConfigureAwait(false);
+                if (n <= 0)
+                {
+                    break; // 对端关闭。
+                }
+
+                read += n;
+                if (read >= 2 && head[read - 2] == (byte)'\r' && head[read - 1] == (byte)'\n')
+                {
+                    break; // 状态行读完。
+                }
+            }
+
             if (read < 12)
             {
                 _ipPool.ReportQuality(ip, false, 0);
