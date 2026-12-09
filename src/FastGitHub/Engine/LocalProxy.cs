@@ -149,6 +149,7 @@ public sealed class LocalProxy : IDisposable
     private async Task HandleAsync(TcpClient client, CancellationToken ct)
     {
         Interlocked.Increment(ref _activeConnections);
+        string? firstLine = null; // catch 里解析异常主机名用。
         try
         {
             using var owned = client;
@@ -157,6 +158,7 @@ public sealed class LocalProxy : IDisposable
             using var _head = head;
 
             var (requestLine, headers, headTooLarge) = await head.ReadRequestHeadAsync();
+            firstLine = requestLine;
             if (requestLine is null)
             {
                 if (headTooLarge)
@@ -215,9 +217,15 @@ public sealed class LocalProxy : IDisposable
                 await RelayAsync(owned.GetStream(), uri.Host, plainPort, headers, originLine, head.LeftoverBytes, ct);
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            // 客户端中途断开属于正常情况，连接对象由 using 释放。
+            // 客户端中途断开属于正常情况，连接对象由 using 释放；
+            // 但 relay 中途抛错（隧道中断等）属于异常，记进日志。
+            string? host = TryExtractHost(firstLine);
+            if (host is not null)
+            {
+                LogAccess(host, false, 0, null, ex.Message);
+            }
         }
         finally
         {
@@ -683,14 +691,62 @@ public sealed class LocalProxy : IDisposable
         return tcp;
     }
 
-    /// <summary>访问日志：每次 github.com 访问记一行（时间/结果/耗时/所用 IP），
-    /// 落在 AppData/Roaming/FastGitHub/access.log，供事后复盘网络抖动与 IP 选择效果。</summary>
+    /// <summary>访问日志：只记慢访问（≥5s）、失败、异常（relay 中途抛错），
+    /// 落在程序 exe 同级目录 access.log，供事后复盘网络抖动与 IP 选择效果。</summary>
     private static readonly object _logGate = new();
-    private static readonly string AccessLogPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FastGitHub", "access.log");
+    private static readonly string AccessLogPath = Path.Combine(AppContext.BaseDirectory, "access.log");
 
-    private static void LogAccess(string host, bool ok, double elapsedMs, string? ip)
+    /// <summary>从请求行粗提主机名（CONNECT github.com:443 / GET https://...），非 GitHub
+    /// 域名返回 null。仅供异常日志过滤用。</summary>
+    private static string? TryExtractHost(string? requestLine)
     {
+        if (string.IsNullOrWhiteSpace(requestLine))
+        {
+            return null;
+        }
+
+        string[] parts = requestLine.Split(' ');
+        if (parts.Length < 2)
+        {
+            return null;
+        }
+
+        string target = parts[1];
+        if (target.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Uri.TryCreate(target, UriKind.Absolute, out Uri? uri))
+            {
+                return null;
+            }
+
+            target = uri.Host;
+        }
+        else
+        {
+            int colon = target.IndexOf(':');
+            if (colon > 0)
+            {
+                target = target[..colon];
+            }
+        }
+
+        target = target.TrimEnd('.').ToLowerInvariant();
+        return target == "github.com"
+            || target.EndsWith(".github.com", StringComparison.Ordinal)
+            || target.EndsWith(".githubusercontent.com", StringComparison.Ordinal)
+            ? target
+            : null;
+    }
+
+    /// <summary>记录规则：只记三类——慢访问（≥5s）、失败（504/全候选不通）、
+    /// 异常（relay 中途抛错）。正常秒开的访问不记，日志保持精简可读。</summary>
+    private static void LogAccess(string host, bool ok, double elapsedMs, string? ip, string? reason = null)
+    {
+        if (ok && elapsedMs < 5000 && reason is null)
+        {
+            return; // 正常秒开，不记。
+        }
+
         try
         {
             lock (_logGate)
@@ -702,7 +758,8 @@ public sealed class LocalProxy : IDisposable
                 }
 
                 File.AppendAllText(AccessLogPath,
-                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {host} {(ok ? "OK" : "FAILED")} {elapsedMs:F0}ms{(ip is null ? string.Empty : " ip=" + ip)}\n");
+                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {host} {(ok ? "OK" : "FAILED")} {elapsedMs:F0}ms{(ip is null ? string.Empty : " ip=" + ip)}" +
+                    (reason is null ? string.Empty : $" reason={reason}") + "\n");
             }
         }
         catch (Exception)
