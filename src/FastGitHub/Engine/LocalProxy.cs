@@ -616,11 +616,10 @@ public sealed class LocalProxy : IDisposable
     /// <summary>系统代理用 PAC 分流：GitHub 相关域名走本程序加速（带 DIRECT 兜底），其余流量直连。</summary>
     private async Task WritePacAsync(NetworkStream stream)
     {
-        // 非 GitHub 流量的兜底：用户原本手动配了代理就还回原代理，避免开加速后
-        // 公司代理环境下其它站点失联；原本没配才 DIRECT。
-        string fallback = string.IsNullOrWhiteSpace(OriginalProxyServer)
-            ? "DIRECT"
-            : $"PROXY {OriginalProxyServer}";
+        // 非 GitHub 流量的兜底：用户原本手动配了代理且端口此刻有人监听就还回原代理
+        // （公司代理环境避免其它站点失联）；原本没配、或原代理已失效（端口没人听——
+        // clash 没开之类）一律 DIRECT——把流量指向死端口会让所有非 GitHub 页面卡死。
+        string fallback = ResolveFallback();
         string pac = $$"""
 function FindProxyForURL(url, host) {
   if (host == "github.com" || shExpMatch(host, "*.github.com") || shExpMatch(host, "*.githubusercontent.com")) {
@@ -636,6 +635,48 @@ function FindProxyForURL(url, host) {
             "Connection: close\r\n\r\n" +
             pac;
         await WriteRawAsync(stream, response);
+    }
+
+    /// <summary>PAC 兜底：非 GitHub 流量走原手动代理（仅当其端口此刻有人监听），否则 DIRECT。</summary>
+    private string ResolveFallback()
+    {
+        if (string.IsNullOrWhiteSpace(OriginalProxyServer))
+        {
+            return "DIRECT";
+        }
+
+        return IsPortListening(OriginalProxyServer)
+            ? $"PROXY {OriginalProxyServer}"
+            : "DIRECT"; // 原代理已失效：指向死端口会让所有非 GitHub 页面卡死。
+    }
+
+    /// <summary>探测 host:port 是否有进程在监听（1s 超时）。用于判断原手动代理是否还活着。</summary>
+    private static bool IsPortListening(string proxyServer)
+    {
+        string trimmed = proxyServer.Trim();
+        int colon = trimmed.LastIndexOf(':');
+        if (colon <= 0 || !int.TryParse(trimmed[(colon + 1)..], out int port) || port <= 0 || port > 65535)
+        {
+            return false;
+        }
+
+        string host = trimmed[..colon];
+        try
+        {
+            using var tcp = new TcpClient();
+            var ar = tcp.BeginConnect(host, port, null, null);
+            if (!ar.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(1)))
+            {
+                return false;
+            }
+
+            tcp.EndConnect(ar);
+            return tcp.Connected;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     private static async Task WriteRawAsync(NetworkStream stream, string text)
