@@ -16,14 +16,16 @@ Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（�
 连接顺序经过多轮实战优化，当前为：
 
 ```
-上次成功的 IP（秒开复用）
-  → 体检确认可用的池 IP（带 github.com SNI 实测，5 分钟有效）
-  → 系统 DNS
+体检确认可用的池 IP（带 github.com SNI 实测，5 分钟有效）
+  → 上次成功的 IP（秒开复用）
+  → GitHub 官方 IP 段池候选（按实测质量排序）
+  → 系统 DNS（1.5s 超时封顶，坏 DNS 直接落到 DoH）
   → DoH（AliDNS，国内实测稳定）
-  → GitHub 官方 IP 段池兜底
 ```
 
-**后台链路体检**（`LinkHealthChecker`）：程序空闲时每 30 秒轮流对池内 IP 做三重探测——TCP 连通 → 带 `github.com` SNI 的 TLS 握手（校验证书）→ 发一个 HTTP GET 要 2xx/3xx。三关全过才标记可用，5 分钟内有效。有活跃连接时自动让路。
+池候选排在系统 DNS **之前**是刻意的：系统 DNS 常给出"能连但跑不动"的假可用 IP（TCP 一通就被信任使用是空闲后冷启动卡 20s+ 的根因）。参照 FastGithub 的机制——永远从实测质量排序的候选里选 IP，DNS 答案只补充候选池。
+
+**后台链路体检**（`LinkHealthChecker`）：开启加速后**立刻并发实测全部候选 IP**（启动预热，不等首轮），之后程序空闲时每 30 秒轮流对池内 IP 做三重探测——TCP 连通 → 带 `github.com` SNI 的 TLS 握手（校验证书）→ 发一个 HTTP GET 要 2xx/3xx。三关全过才标记可用，5 分钟内有效。有活跃连接时自动让路。
 
 这个机制解决的核心问题：系统 DNS 常给出"能连但跑不动"的假可用 IP（TCP/TLS/首字节全正常，但 540KB 页面传十几秒，浏览器体感就是打不开）。体检确认可用的 IP 才会被优先使用。
 
@@ -39,7 +41,7 @@ Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（�
 
 | 目录 | 大小 | 适用场景 |
 |---|---|---|
-| `publish/FastGitHub.exe` | ~154 MB | **self-contained 单文件**：.NET 运行时 + WPF 原生 DLL 全嵌 exe。拷到任何 Win11 x64 双击就跑，**无需安装任何东西**。适合分发给没装 .NET 的机器。 |
+| `publish-v2/FastGitHub.exe` | ~154 MB | **self-contained 单文件**：.NET 运行时 + WPF 原生 DLL 全嵌 exe。拷到任何 Win11 x64 双击就跑，**无需安装任何东西**。适合分发给没装 .NET 的机器。 |
 | `publish-fdd/FastGitHub.exe` | ~239 KB | **框架依赖版**：不嵌运行时，体积缩 680 倍。但目标机器**必须已装 .NET 8 桌面运行时**，否则报 "You must install .NET"。适合内网统一装了 .NET 的机器。 |
 
 > 154 MB 里 99.8% 是 .NET 运行时本身，程序代码只有几百 KB。关 ReadyToRun、砍全球化数据等变体实测均无体积变化——self-contained 的下限就是这么大。
