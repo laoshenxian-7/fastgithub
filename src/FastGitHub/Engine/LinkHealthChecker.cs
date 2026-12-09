@@ -123,12 +123,15 @@ public sealed class LinkHealthChecker : IDisposable
 
         try
         {
+            // 轮换计数先推进再判断让路：keep-alive 隧道常驻导致连续让路时，
+            // 下次能从下一个窗口接着探，而不是永远卡在同一批目标。
+            int round = _round++;
             if (_isBusy())
             {
-                return; // 正在服务用户连接，体检让路。
+                return; // 正在服务用户连接，体检让路（轮换已推进）。
             }
 
-            IReadOnlyList<string> targets = _ipPool.GetProbeTargets(_perCycle, _round++);
+            IReadOnlyList<string> targets = _ipPool.GetProbeTargets(_perCycle, round);
             foreach (string ip in targets)
             {
                 await ProbeOneAsync(ip).ConfigureAwait(false);

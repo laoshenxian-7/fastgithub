@@ -32,6 +32,18 @@ public sealed class DohResolveException : Exception
     }
 }
 
+/// <summary>
+/// 端点返回 Status==3（NXDOMAIN）：域名确实无记录。这是端点的合法应答，
+/// 与传输/HTTP 故障不同——不应把端点计入失败、更不该冷却它。
+/// </summary>
+public sealed class DohNxDomainException : Exception
+{
+    public DohNxDomainException(string host)
+        : base($"{host} 无 A 记录（NXDOMAIN）")
+    {
+    }
+}
+
 /// <summary>内置端点清单（初始顺序；运行中按结果自适应重排：成功前移、失败后移）。</summary>
 public static class DohEndpoints
 {
@@ -49,14 +61,13 @@ public sealed class DohResolver : IDnsLookup, IDisposable
     private const int MinCacheSeconds = 120;
     private const int MaxCacheSeconds = 3600;
 
-    /// <summary>
-    /// GitHub 官方经典 IPv4 段：实测本机 AliDNS 给 github.com 的答案（20.6.7.17）不可达，
     private readonly Func<DohTarget, HttpClient> _clientFactory;
     private readonly List<DohEndpoint> _endpoints; // 可变顺序，锁内读写。
     private readonly TimeSpan _failureCooldown;
     private const int MaxCacheEntries = 512;
     private readonly Dictionary<string, (IReadOnlyList<string> Ips, DateTime ExpiresUtc)> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _failedUntilUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task<IReadOnlyList<string>>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _lastFailureDetail = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<DohTarget, HttpClient> _clients = new();
     private readonly object _gate = new();
@@ -71,7 +82,12 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         _failureCooldown = failureCooldown ?? TimeSpan.FromMinutes(5);
     }
 
-    public async Task<IReadOnlyList<string>> ResolveAsync(string host, CancellationToken ct = default)
+    /// <summary>
+    /// 按域名做单飞合并：同一域名并发解析时共享一次在途查询，
+    /// 避免一次页面加载的 6-10 个连接各自发一遍相同的 DoH 请求。
+    /// 任务完成（含异常）即从在途表移除；缓存仍只在成功时写入。
+    /// </summary>
+    public Task<IReadOnlyList<string>> ResolveAsync(string host, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(host))
         {
@@ -80,6 +96,29 @@ public sealed class DohResolver : IDnsLookup, IDisposable
 
         string name = host.Trim().TrimEnd('.');
 
+        Task<IReadOnlyList<string>>? shared;
+        lock (_gate)
+        {
+            if (_inFlight.TryGetValue(name, out shared))
+            {
+                return shared.WaitAsync(ct);
+            }
+
+            var task = ResolveCoreAsync(name, ct);
+            _inFlight[name] = task;
+            // 完成即摘除（成功/失败都摘），失败可重试、成功由缓存接管。
+            task.ContinueWith(
+                (_, key) => { lock (_gate) { _inFlight.Remove((string)key!); } },
+                name,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return task;
+        }
+    }
+
+    private async Task<IReadOnlyList<string>> ResolveCoreAsync(string name, CancellationToken ct)
+    {
         lock (_gate)
         {
             if (_cache.TryGetValue(name, out var hit))
@@ -129,6 +168,13 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     throw;
+                }
+                catch (DohNxDomainException ex)
+                {
+                    // Status==3（NXDOMAIN）是端点的合法应答——它在线且正常工作，
+                    // 只是这个域名确实没有记录。不冷却该端点，只记入失败详情。
+                    endpointFailures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
+                    allTargetsFailed = true;
                 }
                 catch (Exception ex)
                 {
@@ -242,6 +288,16 @@ public sealed class DohResolver : IDnsLookup, IDisposable
 
         string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(body);
+
+        // 先看应答 Status：3 = NXDOMAIN，是端点的"合法无记录"应答（域名确实不存在），
+        // 不能和传输/HTTP 故障混为一谈——否则一次 NXDOMAIN 就把唯一端点冷却 5 分钟。
+        if (doc.RootElement.TryGetProperty("Status", out var status)
+            && status.ValueKind == JsonValueKind.Number
+            && status.GetInt32() == 3)
+        {
+            throw new DohNxDomainException(name);
+        }
+
         if (!doc.RootElement.TryGetProperty("Answer", out var answer) || answer.ValueKind != JsonValueKind.Array)
         {
             return (Array.Empty<string>(), 0);

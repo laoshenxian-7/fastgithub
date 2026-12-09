@@ -16,7 +16,6 @@ public sealed class GitHubIpPool
         "140.82.112.3", "140.82.112.4", "140.82.113.3", "140.82.113.4",
         "140.82.114.3", "140.82.114.4", "140.82.116.3", "140.82.116.4",
         "20.205.243.166", "20.205.243.168",
-        "185.199.108.153", "185.199.109.153",
         "192.30.255.112", "192.30.255.113",
     ];
 
@@ -43,7 +42,10 @@ public sealed class GitHubIpPool
         {
             var now = DateTime.UtcNow;
             var list = new List<string>(StaticCandidates.Length + 1);
-            if (_lastGood is not null)
+            // 只有 _lastGood 有未过期的体检记录时才信任它、排到队首；
+            // 否则它可能只是"TCP 连得上"的地址（Pages CDN 之类握手能过但对
+            // github.com 返回 404），钉在首位会阻断自愈，交给质量分正常排序。
+            if (_lastGood is not null && IsVerifiedFreshLocked(_lastGood, now))
             {
                 list.Add(_lastGood);
             }
@@ -54,6 +56,29 @@ public sealed class GitHubIpPool
                 .ThenBy(ip => Array.IndexOf(StaticCandidates, ip)));
             return list;
         }
+    }
+
+    /// <summary>
+    /// 该 IP 是否有未过期的体检质量记录（体检确认过真的在提供 github.com 服务）。
+    /// 供主站连接判断能否把一个"TCP 连通"的地址记为可用——只通 TCP 不算数，
+    /// Pages CDN 之类握手能过但返回 404 的地址不能被钉成 _lastGood。
+    /// </summary>
+    public bool IsVerifiedFresh(string ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return IsVerifiedFreshLocked(ip, DateTime.UtcNow);
+        }
+    }
+
+    private bool IsVerifiedFreshLocked(string ip, DateTime now)
+    {
+        return _quality.TryGetValue(ip, out var q) && q.ExpiresAt > now;
     }
 
     /// <summary>

@@ -60,7 +60,9 @@ public sealed class LocalProxyTests : IAsyncLifetime
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         NetworkStream proxyStream = client.GetStream();
 
-        await proxyStream.WriteAsync(Encoding.ASCII.GetBytes($"CONNECT 127.0.0.1:{targetPort} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+        // 目标用 GitHub 域名（CONNECT 白名单只放行 GitHub 相关域名），端口指向本地测试监听。
+        await proxyStream.WriteAsync(Encoding.ASCII.GetBytes(
+            $"CONNECT raw.githubusercontent.com:{targetPort} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
         string head = await ReadResponseHeadAsync(client);
         Assert.Contains("200 Connection Established", head);
 
@@ -102,10 +104,27 @@ public sealed class LocalProxyTests : IAsyncLifetime
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         NetworkStream stream = client.GetStream();
-        await stream.WriteAsync(Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: x\r\n\r\n"));
+        // 目标必须是白名单内的 GitHub 域名，才会走到上游连接（并全部连不通）。
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("CONNECT github.com:1 HTTP/1.1\r\nHost: x\r\n\r\n"));
 
         string head = await ReadResponseHeadAsync(client);
         Assert.Contains("504", head);
+    }
+
+    /// <summary>回归 P3-10：CONNECT 只服务 GitHub 域名，本机进程不能把它当通用 TCP 中转。</summary>
+    [Fact]
+    public async Task Connect_to_non_github_host_is_rejected()
+    {
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0,
+            connectTimeout: TimeSpan.FromMilliseconds(300), useIpPoolFallback: false);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("CONNECT example.com:443 HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+        string head = await ReadResponseHeadAsync(client);
+        Assert.Contains("403", head);
     }
 
     /// <summary>普通 HTTP 请求（非 CONNECT，绝对地址形式）也要能透传成原址请求。</summary>
@@ -331,14 +350,14 @@ public sealed class LocalProxyTests : IAsyncLifetime
         TcpClient? serverClient = null;
         _ = Task.Run(async () => { serverClient = await target.AcceptTcpClientAsync(); });
 
-        // host 用系统 DNS 解析不了（被污染）的域名：CONNECT 不碰系统 DNS，
-        // 一律用注入的 DNS（DoH）取真实地址再打通。
+        // host 用 GitHub 域名（满足 CONNECT 白名单），靠注入的 DNS（DoH）取真实地址，
+        // 不碰系统 DNS——验证主链路始终走注入的解析器。
         using var proxy = new LocalProxy(new FixedDns(_targetIp!), preferredPort: 0, connectTimeout: TimeSpan.FromSeconds(4));
         proxy.Start();
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         NetworkStream stream = client.GetStream();
-        await stream.WriteAsync(Encoding.ASCII.GetBytes($"CONNECT no-such-host.invalid:{targetPort} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"CONNECT raw.githubusercontent.com:{targetPort} HTTP/1.1\r\nHost: x\r\n\r\n"));
 
         string head = await ReadResponseHeadAsync(client);
         Assert.Contains("200 Connection Established", head);

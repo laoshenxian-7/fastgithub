@@ -14,11 +14,11 @@ public sealed class GitHubIpPoolTests
         var pool = new GitHubIpPool();
         pool.ReportQuality("140.82.112.3", true, 800);   // 慢但可用
         pool.ReportQuality("20.205.243.166", true, 300); // 快
-        pool.ReportQuality("185.199.108.153", true, 100); // 最快（但真实场景会被 HTTP 层排除）
+        pool.ReportQuality("192.30.255.112", true, 100); // 最快
 
         var verified = pool.GetVerifiedCandidates();
-        // 按延迟升序：185.199.108.153(100) → 20.205.243.166(300) → 140.82.112.3(800)
-        Assert.Equal(["185.199.108.153", "20.205.243.166", "140.82.112.3"], verified);
+        // 按延迟升序：192.30.255.112(100) → 20.205.243.166(300) → 140.82.112.3(800)
+        Assert.Equal(["192.30.255.112", "20.205.243.166", "140.82.112.3"], verified);
     }
 
     [Fact]
@@ -26,28 +26,44 @@ public sealed class GitHubIpPoolTests
     {
         var pool = new GitHubIpPool();
         pool.ReportQuality("140.82.112.3", true, 500);
-        pool.ReportQuality("185.199.108.153", false, 0); // 探测失败：移除
+        pool.ReportQuality("192.30.255.112", false, 0); // 探测失败：移除
         pool.ReportQuality("20.205.243.166", true, 400);
 
         var verified = pool.GetVerifiedCandidates();
         Assert.Equal(["20.205.243.166", "140.82.112.3"], verified);
-        Assert.DoesNotContain("185.199.108.153", verified);
+        Assert.DoesNotContain("192.30.255.112", verified);
     }
 
     [Fact]
-    public void GetCandidates_puts_last_good_first_then_quality_order()
+    public void GetCandidates_puts_verified_last_good_first_then_quality_order()
     {
         var pool = new GitHubIpPool();
         pool.MarkGood("20.205.243.166");
+        // 只有体检确认过（有新鲜质量记录）的 _lastGood 才排第一。
+        pool.ReportQuality("20.205.243.166", true, 100);
         pool.ReportQuality("140.82.112.3", true, 700);
-        pool.ReportQuality("185.199.109.153", true, 900);
+        pool.ReportQuality("140.82.112.4", true, 900);
 
         var candidates = pool.GetCandidates();
-        Assert.Equal("20.205.243.166", candidates[0]); // 上次成功的永远第一
-        // 其余按质量：140.82.112.3(700) → 185.199.109.153(900) → 无数据的静态序
+        Assert.Equal("20.205.243.166", candidates[0]); // 体检确认过的上次成功排最前
+        // 其余按质量：140.82.112.3(700) → 140.82.112.4(900) → 无数据的静态序
         var rest = candidates.Skip(1).ToList();
         Assert.Equal("140.82.112.3", rest[0]);
-        Assert.Equal("185.199.109.153", rest[1]);
+        Assert.Equal("140.82.112.4", rest[1]);
+    }
+
+    [Fact]
+    public void GetCandidates_unverified_last_good_is_not_pinned_first()
+    {
+        var pool = new GitHubIpPool();
+        // 只 MarkGood（TCP 连通）而无体检记录：不得钉在首位，否则 Pages CDN
+        // 之类"握手能过但对 github.com 404"的地址会阻断自愈。
+        pool.MarkGood("192.30.255.112");
+        pool.ReportQuality("140.82.112.3", true, 500);
+
+        var candidates = pool.GetCandidates();
+        Assert.Equal("140.82.112.3", candidates[0]); // 按质量排序，lastGood 不插队
+        Assert.DoesNotContain("192.30.255.112", candidates); // 无体检记录即按静态序对待，不被钉在首位
     }
 
     [Fact]
@@ -68,7 +84,7 @@ public sealed class GitHubIpPoolTests
         var r1 = pool.GetProbeTargets(3, 1);
         var r2 = pool.GetProbeTargets(3, 2);
 
-        // 三轮不重复（池有 14 个 IP，取 3 个轮转）。
+        // 三轮不重复（池有 12 个 IP，取 3 个轮转）。
         var all = new HashSet<string>(r0);
         all.UnionWith(r1);
         all.UnionWith(r2);

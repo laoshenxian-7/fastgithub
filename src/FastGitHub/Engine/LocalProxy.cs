@@ -61,6 +61,12 @@ public sealed class LocalProxy : IDisposable
 
     public bool IsRunning => _listener is not null;
 
+    /// <summary>
+    /// 用户开启加速前系统代理的原值（ProxyServer）。PAC 的非 GitHub 兜底分支用它：
+    /// 原本手动配了代理就还回原代理，为空才 DIRECT——否则开加速后其它站点失联。
+    /// </summary>
+    public string OriginalProxyServer { get; set; } = string.Empty;
+
     /// <summary>在 127.0.0.1 上开始监听并处理连接。</summary>
     public void Start()
     {
@@ -97,7 +103,9 @@ public sealed class LocalProxy : IDisposable
         {
             _healthChecker = new LinkHealthChecker(
                 _ipPool,
-                isBusy: () => Volatile.Read(ref _activeConnections) != 0);
+                // 活跃连接 ≥2 才算忙：单条 keep-alive 隧道常驻时若也算忙，
+                // 体检 tick 会永久让路，质量分 5 分钟内全部过期、自愈失效。
+                isBusy: () => Volatile.Read(ref _activeConnections) >= 2);
             _healthChecker.Start();
 
             // 启动即预热：不等首轮 45s，并发实测全部候选 IP，把最快的写回池。
@@ -171,6 +179,15 @@ public sealed class LocalProxy : IDisposable
                 if (!TryParseHostPort(parts[1], out string host, out int port))
                 {
                     await WriteRawAsync(owned.GetStream(), "HTTP/1.1 400 Bad Request\r\n\r\n");
+                    return;
+                }
+
+                // CONNECT 只服务 GitHub 相关域名：本程序是 GitHub 加速器，不是通用
+                // TCP 中转。PAC 已把非 GitHub 流量引走，但本机进程可以不经 PAC 直接
+                // 发 CONNECT，这里补一道白名单，挡住把它当任意 TCP 跳板用。
+                if (!IsGitHubHost(host))
+                {
+                    await WriteRawAsync(owned.GetStream(), "HTTP/1.1 403 Forbidden\r\n\r\n");
                     return;
                 }
 
@@ -252,7 +269,9 @@ public sealed class LocalProxy : IDisposable
         // 仅主站生效——子域名（raw. 等）是另一套 IP 段，套主站池会连错服务。
         if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
         {
-            (upstream, connectedIp) = await ConnectUpstreamAsync(_ipPool.GetCandidates(), port, ct);
+            // 尝试数封顶（前 6 个按质量排序的候选）：串行试满十几个候选、每个 1s
+            // 超时会把首屏拖到十几秒，封顶后最坏也只有 6s 量级。
+            (upstream, connectedIp) = await ConnectUpstreamAsync(_ipPool.GetCandidates(), port, ct, maxAttempts: 6);
         }
 
         // 系统 DNS 优先（快），池候选全连不通时才用。
@@ -295,7 +314,10 @@ public sealed class LocalProxy : IDisposable
         }
 
         // 只有主站的成功 IP 才记入池，供下次直接复用；子域名 IP 段不同，不污染池。
-        if (connectedIp is not null && isMainSite)
+        // 且只记入"体检确认过"的 IP：ConnectUpstreamAsync 只做 TCP 连通测试，
+        // Pages CDN 之类握手能过但对 github.com 404 的地址若被钉成 _lastGood，
+        // 阻断时段 web 段全断、CDN 可连时就会被钉死且不自愈。
+        if (connectedIp is not null && isMainSite && _ipPool.IsVerifiedFresh(connectedIp))
         {
             _ipPool.MarkGood(connectedIp);
         }
@@ -342,9 +364,19 @@ public sealed class LocalProxy : IDisposable
         using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task toUpstream = PumpAsync(clientStream, upstreamStream, pumpCts.Token);
         Task toClient = PumpAsync(upstreamStream, clientStream, pumpCts.Token);
-        await Task.WhenAny(toUpstream, toClient);
-        pumpCts.Cancel();
-        await Task.WhenAll(toUpstream, toClient);
+        Task done = await Task.WhenAny(toUpstream, toClient);
+        if (done.IsFaulted)
+        {
+            // 某方向异常退出：立即取消另一方向并等它收尾。
+            pumpCts.Cancel();
+            await Task.WhenAll(toUpstream, toClient);
+        }
+        else
+        {
+            // 某方向正常 EOF（读返回 0，半关闭）：不立刻掐断另一方向，
+            // 让它把对方剩余的数据送完——它自带空闲超时兜底，不会永久挂住。
+            await Task.WhenAll(toUpstream, toClient);
+        }
     }
     /// <summary>
     /// 每连接一份的请求头读取器：块状读（不再逐字节），缓冲复用，
@@ -490,7 +522,7 @@ public sealed class LocalProxy : IDisposable
         }
     }
 
-    /// <summary>单向搬运；对端关闭或长时间无数据即返回。</summary>
+    /// <summary>单向搬运；对端关闭或长时间无数据即返回。读、写各有独立空闲超时。</summary>
     private async Task PumpAsync(Stream source, Stream sink, CancellationToken ct)
     {
         const int BufferSize = 64 * 1024;
@@ -505,6 +537,12 @@ public sealed class LocalProxy : IDisposable
                 try
                 {
                     read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), idle.Token).ConfigureAwait(false);
+                    if (read > 0)
+                    {
+                        // 写与读共享同一个空闲超时预算：写挂住（对端不收数据）时同一段
+                        // 超时兜底取消，不依赖外层 ct 单独救写方向。
+                        await sink.WriteAsync(buffer.AsMemory(0, read), idle.Token).ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -515,8 +553,6 @@ public sealed class LocalProxy : IDisposable
                 {
                     return;
                 }
-
-                await sink.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             }
         }
         finally
@@ -525,11 +561,21 @@ public sealed class LocalProxy : IDisposable
         }
     }
 
+    /// <summary>
+    /// 逐个尝试候选 IP 直到打通一个。maxAttempts 封顶尝试数，避免主站串行试满
+    /// 十几个候选（每个 1s 超时）把首屏拖到十几秒；verified/preferred 阶段候选少，不限。
+    /// </summary>
     private async Task<(TcpClient? Client, string? Ip)> ConnectUpstreamAsync(
-        IReadOnlyList<string> ips, int port, CancellationToken ct)
+        IReadOnlyList<string> ips, int port, CancellationToken ct, int maxAttempts = int.MaxValue)
     {
+        int tried = 0;
         foreach (string ip in ips)
         {
+            if (tried >= maxAttempts)
+            {
+                break;
+            }
+
             IPAddress? address;
             try
             {
@@ -540,17 +586,20 @@ public sealed class LocalProxy : IDisposable
                 continue; // DoH 偶发返回脏数据（如带域名字符串），跳过这一个。
             }
 
+            tried++;
+            TcpClient? tcp = null;
             try
             {
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 linked.CancelAfter(_connectTimeout);
-                var tcp = NewTcpClient();
+                tcp = NewTcpClient();
                 await tcp.ConnectAsync(address, port, linked.Token);
                 return (tcp, ip);
             }
             catch (Exception)
             {
-                // 这个地址连不上，试下一个。
+                // 这个地址连不上，试下一个。socket 必须立刻释放，不等 GC。
+                tcp?.Dispose();
             }
         }
 
@@ -567,12 +616,17 @@ public sealed class LocalProxy : IDisposable
     /// <summary>系统代理用 PAC 分流：GitHub 相关域名走本程序加速（带 DIRECT 兜底），其余流量直连。</summary>
     private async Task WritePacAsync(NetworkStream stream)
     {
+        // 非 GitHub 流量的兜底：用户原本手动配了代理就还回原代理，避免开加速后
+        // 公司代理环境下其它站点失联；原本没配才 DIRECT。
+        string fallback = string.IsNullOrWhiteSpace(OriginalProxyServer)
+            ? "DIRECT"
+            : $"PROXY {OriginalProxyServer}";
         string pac = $$"""
 function FindProxyForURL(url, host) {
   if (host == "github.com" || shExpMatch(host, "*.github.com") || shExpMatch(host, "*.githubusercontent.com")) {
     return "PROXY 127.0.0.1:{{Port}}; DIRECT";
   }
-  return "DIRECT";
+  return "{{fallback}}";
 }
 """;
         string response =
@@ -586,7 +640,9 @@ function FindProxyForURL(url, host) {
 
     private static async Task WriteRawAsync(NetworkStream stream, string text)
     {
-        byte[] bytes = Encoding.ASCII.GetBytes(text);
+        // Latin1 而非 ASCII：请求头是按 Latin1 解码的，非 ASCII 字节（0x80-0xFF）用
+        // ASCII 重编码会变 '?' 损坏数据，Latin1 原样保留（ASCII 字节两者结果相同）。
+        byte[] bytes = Encoding.Latin1.GetBytes(text);
         await stream.WriteAsync(bytes.AsMemory());
         await stream.FlushAsync();
     }
@@ -617,6 +673,23 @@ function FindProxyForURL(url, host) {
         }
 
         return valid;
+    }
+
+    /// <summary>
+    /// CONNECT 目标是否属于 GitHub 相关域名（主站、子域名、usercontent 资源域）。
+    /// 大小写不敏感；精确匹配 github.com，其余按 *.github.com / *.githubusercontent.com 通配。
+    /// </summary>
+    private static bool IsGitHubHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        string normalized = host.Trim().TrimEnd('.').ToLowerInvariant();
+        return normalized.Equals("github.com", StringComparison.Ordinal)
+            || normalized.EndsWith(".github.com", StringComparison.Ordinal)
+            || normalized.EndsWith(".githubusercontent.com", StringComparison.Ordinal);
     }
 
     private static bool TryParseHostPort(string target, out string host, out int port)
