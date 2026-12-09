@@ -99,6 +99,11 @@ public sealed class LocalProxy : IDisposable
                 _ipPool,
                 isBusy: () => Volatile.Read(ref _activeConnections) != 0);
             _healthChecker.Start();
+
+            // 启动即预热：不等首轮 45s，并发实测全部候选 IP，把最快的写回池。
+            // 参照 FastGithub 的"持续测速选最快 IP"——池必须一开加速就是热的，
+            // 否则主站连接只能信任系统 DNS 给的"能连但未必最快"的 IP。
+            _ = Task.Run(() => _healthChecker.WarmUpAsync());
         }
 
         // 空闲 60s 后把用过的内存还给系统，避免托盘程序长期占着工作集。

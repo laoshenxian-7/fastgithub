@@ -65,6 +65,51 @@ public sealed class LinkHealthChecker : IDisposable
         _timer = new System.Threading.Timer(OnTick, null, TimeSpan.FromSeconds(45), TimeSpan.FromSeconds(30));
     }
 
+    /// <summary>
+    /// 启动预热：对全部候选 IP 并发实测（TCP+TLS+HTTP 三关），把最快的可用 IP 立刻写回池。
+    /// 不等首轮 45s——参照 FastGithub 的"持续测速选最快 IP"，池必须一开加速就是热的，
+    /// 否则主站连接只能信任系统 DNS 给的"能连但未必最快"的 IP。
+    /// 与周期体检共用 _running 互斥：预热在跑时 tick 跳过，预热后 tick 补测。
+    /// </summary>
+    public async Task WarmUpAsync()
+    {
+        lock (_gate)
+        {
+            if (_running)
+            {
+                return; // 已有体检/预热在跑。
+            }
+            _running = true;
+        }
+
+        try
+        {
+            if (_isBusy())
+            {
+                return; // 正在服务用户连接，预热让路。
+            }
+
+            IReadOnlyList<string> targets = _ipPool.GetCandidates();
+            var probes = new List<Task>(targets.Count);
+            foreach (string ip in targets)
+            {
+                probes.Add(ProbeOneAsync(ip));
+            }
+            await Task.WhenAll(probes).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 预热是尽力而为，失败不影响代理本体。
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _running = false;
+            }
+        }
+    }
+
     private async void OnTick(object? _)
     {
         lock (_gate)
