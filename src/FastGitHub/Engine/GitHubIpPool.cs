@@ -45,13 +45,18 @@ public sealed class GitHubIpPool
             // 只有 _lastGood 有未过期的体检记录时才信任它、排到队首；
             // 否则它可能只是"TCP 连得上"的地址（Pages CDN 之类握手能过但对
             // github.com 返回 404），钉在首位会阻断自愈，交给质量分正常排序。
-            if (_lastGood is not null && IsVerifiedFreshLocked(_lastGood, now))
+            bool lastGoodPinned = _lastGood is not null && IsVerifiedFreshLocked(_lastGood, now);
+            if (lastGoodPinned)
             {
-                list.Add(_lastGood);
+                list.Add(_lastGood!);
             }
 
+            // 仅当 _lastGood 已被钉在队首时才从下方排序里排除它（避免重复）；
+            // 过期/未验证的 _lastGood 不再被剔除——它留在正常排序里、因质量分过期自然垫底，
+            // 这样体检（GetProbeTargets 基于 GetCandidates）仍能重新探到它、有机会自愈，
+            // 而不是像以前那样被彻底剔出候选池、永远无法恢复。
             list.AddRange(StaticCandidates
-                .Where(ip => !string.Equals(ip, _lastGood, StringComparison.Ordinal))
+                .Where(ip => !(lastGoodPinned && string.Equals(ip, _lastGood, StringComparison.Ordinal)))
                 .OrderBy(ip => ScoreOf(ip, now))
                 .ThenBy(ip => Array.IndexOf(StaticCandidates, ip)));
             return list;
@@ -104,12 +109,18 @@ public sealed class GitHubIpPool
         }
     }
 
-    /// <summary>取上次连通的地址；没有则返回 null。用于跳过 DNS/DoH 直接用已知可用 IP。</summary>
+    /// <summary>
+    /// 取上次连通的地址，仅在它仍有未过期的体检记录时返回（否则 null）。
+    /// 加新鲜度判断：过期的 _lastGood 可能已失效，主站连接若拿它串行先试一次会白等
+    /// 一个连接超时（1s）。过期后交回给候选池排序/竞速处理。
+    /// </summary>
     public string? GetPreferredIp()
     {
         lock (_gate)
         {
-            return _lastGood;
+            return _lastGood is not null && IsVerifiedFreshLocked(_lastGood, DateTime.UtcNow)
+                ? _lastGood
+                : null;
         }
     }
 

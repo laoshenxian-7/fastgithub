@@ -30,13 +30,19 @@ public partial class App : System.Windows.Application
         if (!createdNew)
         {
             System.Windows.MessageBox.Show("程序已经在运行，请到任务栏托盘里操作。", "FastGitHub");
-            Shutdown();
+            // 直接退出进程，不经过 WPF 的 Shutdown/OnExit 流程：此时 _parts.Acceleration、
+            // _parts.Tray 还没赋值（仍是 null!），走 OnExit 会先 SaveSettings 读
+            // _parts.Acceleration.IsAccelerating 而 NRE 崩溃。第二个实例没有任何要清理的资源。
+            Environment.Exit(0);
             return;
         }
 
         _parts.Settings = _parts.Store.Load();
         _parts.Acceleration = new AccelerationService();
-        _parts.Acceleration.StateChanged += (_, _) => Dispatcher.Invoke(SyncUi);
+        // 用 BeginInvoke（异步投递）而非 Invoke（同步阻塞）：后台开/关流水线触发
+        // StateChanged 时若同步 Invoke，UI 线程正在 OnExit 里等 _opGate，后台线程又等
+        // UI 线程处理事件，进程会永久挂死。异步投递不阻塞后台线程，退出时能正常收尾。
+        _parts.Acceleration.StateChanged += (_, _) => Dispatcher.BeginInvoke(SyncUi);
 
         // 崩溃兜底第三层 + 自动开启：串行执行——先还原上次残留，再决定是否自动开启。
         // 不能并发：否则开启流程会把残留的 PAC 值当成原值备份，之后退出还原时又把 PAC
@@ -153,9 +159,14 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         _trimTimer?.Dispose();
-        SaveSettings();
-        _parts.Acceleration.Dispose();
-        _parts.Tray.Dispose();
+        // 全程判空兜底：极早退出的路径（如单实例检查失败）这些部件可能还没赋值。
+        if (_parts.Acceleration is not null)
+        {
+            SaveSettings();
+            _parts.Acceleration.Dispose();
+        }
+
+        _parts.Tray?.Dispose();
         _instanceMutex?.Dispose();
         base.OnExit(e);
     }

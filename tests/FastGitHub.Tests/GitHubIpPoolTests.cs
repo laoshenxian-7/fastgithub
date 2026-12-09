@@ -63,7 +63,10 @@ public sealed class GitHubIpPoolTests
 
         var candidates = pool.GetCandidates();
         Assert.Equal("140.82.112.3", candidates[0]); // 按质量排序，lastGood 不插队
-        Assert.DoesNotContain("192.30.255.112", candidates); // 无体检记录即按静态序对待，不被钉在首位
+        // 回归 P2-5：无体检记录的 _lastGood 不再被剔出候选池（那会让它永不再被
+        // 体检探测、无法自愈），而是留在正常排序里（无新鲜质量分即垫底）。
+        Assert.Contains("192.30.255.112", candidates);
+        Assert.NotEqual("192.30.255.112", candidates[0]); // 但不钉在首位
     }
 
     [Fact]

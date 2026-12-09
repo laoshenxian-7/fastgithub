@@ -70,6 +70,13 @@ public sealed class LocalProxy : IDisposable
     /// <summary>在 127.0.0.1 上开始监听并处理连接。</summary>
     public void Start()
     {
+        // 幂等守卫：重复 Start 会再起一个监听并覆盖 _listener/_acceptCts，
+        // 旧监听/旧 accept 循环/旧体检定时器无人释放。已在跑就直接返回。
+        if (_listener is not null || _acceptCts is not null)
+        {
+            return;
+        }
+
         Exception? last = null;
         for (int attempt = 0; attempt < _maxPortAttempts; attempt++)
         {
@@ -209,6 +216,15 @@ public sealed class LocalProxy : IDisposable
                 if (uri is null || uri.Host.Length == 0)
                 {
                     await WriteRawAsync(owned.GetStream(), "HTTP/1.1 400 Bad Request\r\n\r\n");
+                    return;
+                }
+
+                // 普通 HTTP（绝对地址形式）与 CONNECT 一样只服务 GitHub 域名：本程序是
+                // GitHub 加速器，不是开放转发代理。PAC 已把非 GitHub 流量引走，但本机进程
+                // 可以不经 PAC 直接发绝对地址请求把它当任意 HTTP 跳板，这里补同一道白名单。
+                if (!IsGitHubHost(uri.Host))
+                {
+                    await WriteRawAsync(owned.GetStream(), "HTTP/1.1 403 Forbidden\r\n\r\n");
                     return;
                 }
 
@@ -550,25 +566,50 @@ public sealed class LocalProxy : IDisposable
         }
     }
 
-    /// <summary>单向搬运；对端关闭或长时间无数据即返回。读、写各有独立空闲超时。</summary>
+    /// <summary>
+    /// 单向搬运；对端关闭或长时间无数据即返回。
+    /// 用一个长生命周期 linked CTS + 看门狗实现空闲超时，不再每 64KB 重建 CTS/定时器
+    /// （大传输如 git clone 100MB 会产生上千次创建/注销）。读与写共享同一段空闲预算。
+    /// </summary>
     private async Task PumpAsync(Stream source, Stream sink, CancellationToken ct)
     {
         const int BufferSize = 64 * 1024;
+        const int WatchdogPeriodMs = 5000;
         byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+        // 长生命周期空闲令牌：仅在看门狗判定空闲超时、或外层 ct 取消时触发。
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // 最后一次活动时刻（本轮读+写开始的时刻）。看门狗周期性检查，超过 _idleTimeout 即取消。
+        long lastActivityTicks = DateTime.UtcNow.Ticks;
+        using System.Threading.Timer watchdog = new(
+            _ =>
+            {
+                long elapsed = DateTime.UtcNow.Ticks - Volatile.Read(ref lastActivityTicks);
+                if (elapsed > _idleTimeout.Ticks)
+                {
+                    try
+                    {
+                        idle.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // 传输已结束、令牌已释放，看门狗晚到一拍——忽略。
+                    }
+                }
+            },
+            null, WatchdogPeriodMs, WatchdogPeriodMs);
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (!idle.Token.IsCancellationRequested)
             {
-                using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                idle.CancelAfter(_idleTimeout);
+                // 本轮读+写共享这一个空闲预算：从本轮开始计时，写挂住（对端不收数据）时
+                // 同一段超时兜底取消，不依赖外层 ct 单独救写方向。
+                Volatile.Write(ref lastActivityTicks, DateTime.UtcNow.Ticks);
                 int read;
                 try
                 {
                     read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), idle.Token).ConfigureAwait(false);
                     if (read > 0)
                     {
-                        // 写与读共享同一个空闲超时预算：写挂住（对端不收数据）时同一段
-                        // 超时兜底取消，不依赖外层 ct 单独救写方向。
                         await sink.WriteAsync(buffer.AsMemory(0, read), idle.Token).ConfigureAwait(false);
                     }
                 }
@@ -656,18 +697,22 @@ public sealed class LocalProxy : IDisposable
                 continue; // 脏数据跳过。
             }
 
-            tasks.Add(Task.Run(async () =>
+            tasks.Add(Task.Run<(TcpClient?, string?)>(async () =>
             {
+                TcpClient? tcp = null;
                 try
                 {
                     using var linked = CancellationTokenSource.CreateLinkedTokenSource(raceCts.Token);
                     linked.CancelAfter(_connectTimeout);
-                    var tcp = NewTcpClient();
+                    tcp = NewTcpClient();
                     await tcp.ConnectAsync(address, port, linked.Token);
                     return (tcp, ip);
                 }
                 catch (Exception)
                 {
+                    // 连不上：socket 必须立刻释放，不等 GC。在途任务被 raceCts.Cancel()
+                    // 取消时也走到这里（ConnectAsync 抛 OCE），同样靠这句清理。
+                    tcp?.Dispose();
                     return (null, null);
                 }
             }, ct));
@@ -687,6 +732,18 @@ public sealed class LocalProxy : IDisposable
             if (result.Client is not null)
             {
                 raceCts.Cancel(); // 立即取消其余在途连接（参照 FastGithub）。
+                // 取消只作用于"仍在途"的任务（它们的 catch 会自行释放 socket）。
+                // 已经连上、只是没抢到 WhenAny 头名的落选者持有的是活 socket，
+                // 这里必须显式释放，否则随任务对象被丢弃而泄漏。
+                foreach (Task<(TcpClient? Client, string? Ip)> other in remaining)
+                {
+                    if (other.IsCompleted)
+                    {
+                        (TcpClient? loserClient, _) = await other;
+                        loserClient?.Dispose();
+                    }
+                }
+
                 return result;
             }
         }
@@ -815,7 +872,15 @@ function FindProxyForURL(url, host) {
             : "DIRECT"; // 原代理已失效：指向死端口会让所有非 GitHub 页面卡死。
     }
 
-    /// <summary>探测 host:port 是否有进程在监听（1s 超时）。用于判断原手动代理是否还活着。</summary>
+    /// <summary>端口探测结果缓存（浏览器可能反复拉 PAC，避免每次都同步探测 1s）。</summary>
+    private static readonly object _portProbeGate = new();
+    private static string? _portProbeServer;
+    private static bool _portProbeResult;
+    private static DateTime _portProbeUtc = DateTime.MinValue;
+    private static readonly TimeSpan PortProbeCacheTtl = TimeSpan.FromSeconds(10);
+
+    /// <summary>探测 host:port 是否有进程在监听（1s 超时），结果缓存 10s。
+    /// 用于判断原手动代理是否还活着；连接处理里同步探测很贵，缓存挡住重复探测。</summary>
     private static bool IsPortListening(string proxyServer)
     {
         string trimmed = proxyServer.Trim();
@@ -825,7 +890,31 @@ function FindProxyForURL(url, host) {
             return false;
         }
 
+        lock (_portProbeGate)
+        {
+            if (string.Equals(_portProbeServer, proxyServer, StringComparison.Ordinal)
+                && DateTime.UtcNow - _portProbeUtc < PortProbeCacheTtl)
+            {
+                return _portProbeResult;
+            }
+        }
+
         string host = trimmed[..colon];
+        bool listening = ProbePortOnce(host, port);
+
+        lock (_portProbeGate)
+        {
+            _portProbeServer = proxyServer;
+            _portProbeResult = listening;
+            _portProbeUtc = DateTime.UtcNow;
+        }
+
+        return listening;
+    }
+
+    /// <summary>真正发起一次探测（1s 超时），不做缓存。</summary>
+    private static bool ProbePortOnce(string host, int port)
+    {
         try
         {
             using var tcp = new TcpClient();

@@ -62,6 +62,8 @@ public sealed class AccelerationService : IDisposable
         {
             _opGate.Release();
         }
+
+        RaiseStateChanged();
     }
 
     /// <summary>后台跑整条开启流水线（git 进程、系统代理刷新都可能秒级），调用方 UI 线程不阻塞。</summary>
@@ -86,6 +88,8 @@ public sealed class AccelerationService : IDisposable
             {
                 _opGate.Release();
             }
+
+            RaiseStateChanged();
         });
     }
 
@@ -100,6 +104,8 @@ public sealed class AccelerationService : IDisposable
         {
             _opGate.Release();
         }
+
+        RaiseStateChanged();
     }
 
     /// <summary>后台跑关闭流水线（git 还原 + 系统代理刷新）。</summary>
@@ -116,11 +122,40 @@ public sealed class AccelerationService : IDisposable
             {
                 _opGate.Release();
             }
+
+            RaiseStateChanged();
         });
+    }
+
+    /// <summary>
+    /// 触发状态变更事件。必须在 <see cref="_opGate"/> 之外调用（状态已提交后），
+    /// 且异常只记日志、不回滚已提交的状态：订阅者（UI）若抛错（如 Dispatcher 已关闭时
+    /// Invoke 抛 TaskCanceledException），代理可能已启动、注册表已写——此时回滚会让
+    /// IsAccelerating 与真实网络状态不一致。
+    /// </summary>
+    private void RaiseStateChanged()
+    {
+        try
+        {
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            // 订阅者异常不外抛、不回滚状态，只记日志。
+            System.Diagnostics.Trace.WriteLine($"FastGitHub: StateChanged 订阅者异常（状态保持不变）: {ex.Message}");
+        }
     }
 
     private void StartAcceleratingCore(int preferredPort)
     {
+        // 幂等守卫：开启过程中再点一次"开启"会排队重跑一遍完整开启流水线。
+        // 第二次 Enable 会读到自家 PAC，IsOwnPac 分支把备份的 AutoConfigUrl 置空，
+        // 最终 Restore 会把用户原先的 PAC（如 clash 的 http://127.0.0.1:9090/pac）写成空串。
+        if (IsAccelerating)
+        {
+            return;
+        }
+
         // 先读用户原值：PAC 的非 GitHub 兜底分支要还回用户原本的手动代理，
         // 否则公司代理环境下开加速后其它站点失联。
         SystemProxyState original = _proxyStore.Read();
@@ -157,7 +192,9 @@ public sealed class AccelerationService : IDisposable
         _proxy = proxy;
         Port = proxy.Port;
         IsAccelerating = true;
-        StateChanged?.Invoke(this, EventArgs.Empty);
+        // 状态已提交（_proxy/Port/IsAccelerating）。事件不在这里发：本方法持有 _opGate，
+        // 同步触发 StateChanged 会让订阅者（UI 线程）反向等待本线程，退出时形成死锁。
+        // 事件改由公共入口在 _opGate.Release() 之后触发（见 RaiseStateChanged）。
     }
 
     private void StopAcceleratingCore()
@@ -172,7 +209,7 @@ public sealed class AccelerationService : IDisposable
         _proxy?.Dispose();
         _proxy = null;
         IsAccelerating = false;
-        StateChanged?.Invoke(this, EventArgs.Empty);
+        // 同上：事件移到 _opGate 之外触发，避免持锁时同步回调订阅者造成死锁。
     }
 
     /// <summary>异常兜底（panic 护栏调用）：只还原系统设置，不等代理收尾。</summary>
@@ -237,7 +274,21 @@ public sealed class AccelerationService : IDisposable
         // 只要 _proxy 还在就得走完整关闭流水线（还原注册表/git + 释放监听与定时器）。
         if (_proxy is not null)
         {
-            StopAccelerating();
+            // Dispose 通常在 UI 线程的 OnExit 里被调。不能同步死等 _opGate：
+            // 后台开/关流水线可能仍持有信号量（git 进程、系统代理刷新，秒级），
+            // 同步 Wait 会把退出流程永久挂死。给一个超时兜底：2s 内拿到锁就走完整
+            // 关闭流水线；拿不到（后台还在收尾）就放弃等待，避免进程退出被卡住。
+            if (_opGate.Wait(TimeSpan.FromSeconds(2)))
+            {
+                try
+                {
+                    StopAcceleratingCore();
+                }
+                finally
+                {
+                    _opGate.Release();
+                }
+            }
         }
 
         _opGate.Dispose();

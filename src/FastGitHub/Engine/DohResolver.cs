@@ -44,6 +44,18 @@ public sealed class DohNxDomainException : Exception
     }
 }
 
+/// <summary>
+/// 端点返回 Status==0 但 Answer 为空（NODATA）：域名存在但没有 A 记录。这是端点在线的
+/// 合法应答，与传输/HTTP 故障不同——不应把端点计入失败、更不该冷却它。
+/// </summary>
+public sealed class DohNoDataException : Exception
+{
+    public DohNoDataException(string host)
+        : base($"{host} 存在但无 A 记录（NODATA）")
+    {
+    }
+}
+
 /// <summary>内置端点清单（初始顺序；运行中按结果自适应重排：成功前移、失败后移）。</summary>
 public static class DohEndpoints
 {
@@ -104,7 +116,10 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                 return shared.WaitAsync(ct);
             }
 
-            var task = ResolveCoreAsync(name, ct);
+            // 共享任务用 CancellationToken.None 创建：首个调用方的取消不该连累其它
+            // 共享者（首个取消会让在途任务集体收取消）。各调用方统一用 WaitAsync(ct)
+            // 施加自己的取消/超时——取消只让自己的等待结束，共享查询继续跑完（结果入缓存）。
+            var task = ResolveCoreAsync(name, CancellationToken.None);
             _inFlight[name] = task;
             // 完成即摘除（成功/失败都摘），失败可重试、成功由缓存接管。
             task.ContinueWith(
@@ -113,7 +128,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                 CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
-            return task;
+            return task.WaitAsync(ct);
         }
     }
 
@@ -146,7 +161,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                 continue;
             }
 
-            bool allTargetsFailed = false;
+            bool coolDownEndpoint = false;
             var endpointFailures = new List<string>();
             foreach (var target in Targets(endpoint))
             {
@@ -163,7 +178,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                     }
 
                     endpointFailures.Add($"{endpoint.Name}/{target.Target} 没有返回 A 记录");
-                    allTargetsFailed = true;
+                    coolDownEndpoint = true;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -172,19 +187,29 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                 catch (DohNxDomainException ex)
                 {
                     // Status==3（NXDOMAIN）是端点的合法应答——它在线且正常工作，
-                    // 只是这个域名确实没有记录。不冷却该端点，只记入失败详情。
+                    // 只是这个域名确实没有记录。记入失败详情，但不冷却该端点。
+                    // 域名确实不存在，换本端点的其它 target（IP 直连）也是同样答案，直接下一个端点。
                     endpointFailures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
-                    allTargetsFailed = true;
+                    coolDownEndpoint = false;
+                    break;
+                }
+                catch (DohNoDataException ex)
+                {
+                    // Status==0 但 Answer 空（NODATA）同样是端点在线的合法应答——
+                    // 域名存在、只是没有 A 记录。记入失败详情，但绝不 MarkFailed：
+                    // 否则唯一端点被冷却 5 分钟，域名只是暂时没有 IPv4 就整体解析失败。
+                    endpointFailures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
+                    coolDownEndpoint = false;
                 }
                 catch (Exception ex)
                 {
                     endpointFailures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
-                    allTargetsFailed = true;
+                    coolDownEndpoint = true;
                 }
             }
 
             failures.AddRange(endpointFailures);
-            if (allTargetsFailed)
+            if (coolDownEndpoint)
             {
                 MarkFailed(endpoint.Name);
                 MoveToBack(endpoint.Name);
@@ -291,35 +316,48 @@ public sealed class DohResolver : IDnsLookup, IDisposable
 
         // 先看应答 Status：3 = NXDOMAIN，是端点的"合法无记录"应答（域名确实不存在），
         // 不能和传输/HTTP 故障混为一谈——否则一次 NXDOMAIN 就把唯一端点冷却 5 分钟。
-        if (doc.RootElement.TryGetProperty("Status", out var status)
-            && status.ValueKind == JsonValueKind.Number
-            && status.GetInt32() == 3)
+        int status = doc.RootElement.TryGetProperty("Status", out var statusProp)
+            && statusProp.ValueKind == JsonValueKind.Number
+            ? statusProp.GetInt32()
+            : 0;
+        if (status == 3)
         {
             throw new DohNxDomainException(name);
         }
 
-        if (!doc.RootElement.TryGetProperty("Answer", out var answer) || answer.ValueKind != JsonValueKind.Array)
-        {
-            return (Array.Empty<string>(), 0);
-        }
-
         var ips = new List<string>();
         int minTtl = 0;
-        foreach (var item in answer.EnumerateArray())
+        if (doc.RootElement.TryGetProperty("Answer", out var answer) && answer.ValueKind == JsonValueKind.Array)
         {
-            if (item.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.Number && type.GetInt32() == 1
-                && item.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.String)
+            foreach (var item in answer.EnumerateArray())
             {
-                ips.Add(data.GetString()!);
-                if (item.TryGetProperty("TTL", out var ttl) && ttl.ValueKind == JsonValueKind.Number)
+                if (item.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.Number && type.GetInt32() == 1
+                    && item.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.String)
                 {
-                    int t = ttl.GetInt32();
-                    if (minTtl == 0 || t < minTtl)
+                    ips.Add(data.GetString()!);
+                    if (item.TryGetProperty("TTL", out var ttl) && ttl.ValueKind == JsonValueKind.Number)
                     {
-                        minTtl = t;
+                        int t = ttl.GetInt32();
+                        if (minTtl == 0 || t < minTtl)
+                        {
+                            minTtl = t;
+                        }
                     }
                 }
             }
+        }
+
+        if (ips.Count == 0)
+        {
+            // Status==0 且无 A 记录：合法 NODATA（域名存在但没有 IPv4 答案），端点在线且
+            // 正常工作。绝不能当传输故障冷却端点（否则唯一端点被冷却 5 分钟）。非 0/非 3 的
+            // 其它状态码属于服务端错误，仍走原路径（返回空 → 上层计失败）。
+            if (status == 0)
+            {
+                throw new DohNoDataException(name);
+            }
+
+            return (Array.Empty<string>(), 0);
         }
 
         return (ips, minTtl);

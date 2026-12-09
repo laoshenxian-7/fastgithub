@@ -150,14 +150,31 @@ public sealed class LocalProxyTests : IAsyncLifetime
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         NetworkStream stream = client.GetStream();
+        // 回归 P3-7：普通 HTTP 也只放行 GitHub 域名，故用 GitHub 主机名（FixedDns 把它解析到本地测试监听）。
         await stream.WriteAsync(Encoding.ASCII.GetBytes(
-            $"GET http://no-such-host.invalid:{targetPort}/path HTTP/1.1\r\nHost: no-such-host.invalid\r\nConnection: close\r\n\r\n"));
+            $"GET http://raw.githubusercontent.com:{targetPort}/path HTTP/1.1\r\nHost: raw.githubusercontent.com\r\nConnection: close\r\n\r\n"));
 
         using var reader = new StreamReader(stream, Encoding.ASCII);
         string? statusLine = await reader.ReadLineAsync();
         Assert.Contains("200 OK", statusLine);
         string rest = await reader.ReadToEndAsync();
         Assert.Contains("\r\n\r\nok", rest);
+    }
+
+    /// <summary>回归 P3-7：普通 HTTP 请求非 GitHub 域名被 403 拒绝（不得当任意转发跳板）。</summary>
+    [Fact]
+    public async Task Plain_http_to_non_github_host_is_rejected()
+    {
+        using var proxy = new LocalProxy(new FixedDns(_targetIp!), preferredPort: 0);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            "GET http://example.com/path HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"));
+
+        string head = await ReadResponseHeadAsync(client);
+        Assert.Contains("403", head);
     }
 
     /// <summary>
@@ -196,9 +213,10 @@ public sealed class LocalProxyTests : IAsyncLifetime
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         NetworkStream stream = client.GetStream();
         // 头 + body 同一段发出，确保块状读把 body 一并读进缓冲。
+        // 回归 P3-7：普通 HTTP 只放行 GitHub 域名，故用 GitHub 主机名。
         string request =
-            $"POST http://127.0.0.1:{targetPort}/path HTTP/1.1\r\n" +
-            $"Host: 127.0.0.1\r\n" +
+            $"POST http://raw.githubusercontent.com:{targetPort}/path HTTP/1.1\r\n" +
+            $"Host: raw.githubusercontent.com\r\n" +
             $"Content-Length: {body.Length}\r\n" +
             "\r\n" +
             body;
