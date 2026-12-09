@@ -243,6 +243,7 @@ public sealed class LocalProxy : IDisposable
         bool isMainSite = string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase);
         TcpClient? upstream = null;
         string? connectedIp = null;
+        var sw = Stopwatch.StartNew();
 
         // 体检确认可用的池 IP 优先：实测快 IP 比"上次连得上"的更可信——
         // _lastGood 可能是系统 DNS 给的慢 IP（能连但跑不动），体检数据是此刻实测的。
@@ -269,9 +270,9 @@ public sealed class LocalProxy : IDisposable
         // 仅主站生效——子域名（raw. 等）是另一套 IP 段，套主站池会连错服务。
         if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
         {
-            // 尝试数封顶（前 6 个按质量排序的候选）：串行试满十几个候选、每个 1s
-            // 超时会把首屏拖到十几秒，封顶后最坏也只有 6s 量级。
-            (upstream, connectedIp) = await ConnectUpstreamAsync(_ipPool.GetCandidates(), port, ct, maxAttempts: 6);
+            // 并发竞速：同时连全部候选、谁快用谁——坏窗口里 1-2s 出答案，串行
+            // 试十几个候选每个 1s 超时会把首屏拖到十几秒。
+            (upstream, connectedIp) = await ConnectUpstreamRaceAsync(_ipPool.GetCandidates(), port, ct);
         }
 
         // 系统 DNS 优先（快），池候选全连不通时才用。
@@ -310,6 +311,10 @@ public sealed class LocalProxy : IDisposable
         if (upstream is null)
         {
             await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
+            if (isMainSite)
+            {
+                LogAccess(host, false, sw.Elapsed.TotalMilliseconds, null);
+            }
             return;
         }
 
@@ -320,6 +325,11 @@ public sealed class LocalProxy : IDisposable
         if (connectedIp is not null && isMainSite && _ipPool.IsVerifiedFresh(connectedIp))
         {
             _ipPool.MarkGood(connectedIp);
+        }
+
+        if (isMainSite)
+        {
+            LogAccess(host, true, sw.Elapsed.TotalMilliseconds, connectedIp);
         }
 
         using var _ = upstream;
@@ -606,11 +616,99 @@ public sealed class LocalProxy : IDisposable
         return (null, null);
     }
 
+    /// <summary>
+    /// 并发竞速连接（参照 FastGithub OrderByConnectAnyAsync）：同时对所有候选发起 TCP，
+    /// 谁先连上用谁——坏窗口里 1-2s 出答案，串行试 6 个要白等 6s+。
+    /// 失败的任务立即淘汰继续等赢家；赢家出现即取消其余在途连接，不泄漏 socket。
+    /// </summary>
+    private async Task<(TcpClient? Client, string? Ip)> ConnectUpstreamRaceAsync(
+        IReadOnlyList<string> ips, int port, CancellationToken ct)
+    {
+        var tasks = new List<Task<(TcpClient? Client, string? Ip)>>();
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        foreach (string ip in ips)
+        {
+            IPAddress? address;
+            try
+            {
+                address = IPAddress.Parse(ip);
+            }
+            catch (Exception)
+            {
+                continue; // 脏数据跳过。
+            }
+
+            tasks.Add(Task.Run(async () =>
+            {
+                try
+                {
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(raceCts.Token);
+                    linked.CancelAfter(_connectTimeout);
+                    var tcp = NewTcpClient();
+                    await tcp.ConnectAsync(address, port, linked.Token);
+                    return (tcp, ip);
+                }
+                catch (Exception)
+                {
+                    return (null, null);
+                }
+            }, ct));
+        }
+
+        if (tasks.Count == 0)
+        {
+            return (null, null);
+        }
+
+        var remaining = tasks;
+        while (remaining.Count > 0)
+        {
+            Task<(TcpClient? Client, string? Ip)> done = await Task.WhenAny(remaining);
+            remaining.Remove(done);
+            (TcpClient? Client, string? Ip) result = await done;
+            if (result.Client is not null)
+            {
+                raceCts.Cancel(); // 立即取消其余在途连接（参照 FastGithub）。
+                return result;
+            }
+        }
+
+        return (null, null);
+    }
+
     private static TcpClient NewTcpClient()
     {
         var tcp = new TcpClient();
         tcp.NoDelay = true;
         return tcp;
+    }
+
+    /// <summary>访问日志：每次 github.com 访问记一行（时间/结果/耗时/所用 IP），
+    /// 落在 AppData/Roaming/FastGitHub/access.log，供事后复盘网络抖动与 IP 选择效果。</summary>
+    private static readonly object _logGate = new();
+    private static readonly string AccessLogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FastGitHub", "access.log");
+
+    private static void LogAccess(string host, bool ok, double elapsedMs, string? ip)
+    {
+        try
+        {
+            lock (_logGate)
+            {
+                // 超过 2MB 截断重写，避免托盘程序长期运行把日志写爆。
+                if (File.Exists(AccessLogPath) && new FileInfo(AccessLogPath).Length > 2 * 1024 * 1024)
+                {
+                    File.WriteAllText(AccessLogPath, string.Empty);
+                }
+
+                File.AppendAllText(AccessLogPath,
+                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {host} {(ok ? "OK" : "FAILED")} {elapsedMs:F0}ms{(ip is null ? string.Empty : " ip=" + ip)}\n");
+            }
+        }
+        catch (Exception)
+        {
+            // 日志失败绝不影响代理本体。
+        }
     }
 
     /// <summary>系统代理用 PAC 分流：GitHub 相关域名走本程序加速（带 DIRECT 兜底），其余流量直连。</summary>
