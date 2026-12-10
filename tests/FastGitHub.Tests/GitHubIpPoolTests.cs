@@ -194,6 +194,28 @@ public sealed class GitHubIpPoolTests
     }
 
     /// <summary>
+    /// 体检目标按域名分层：主站静态段轮转探；子域名池只探 lastGood 动态地址——
+    /// 候选列表借的主站静态段不提供子域服务（GET / 必 404），拿子域 SNI 探是白造流量。
+    /// </summary>
+    [Fact]
+    public void Subdomain_probe_targets_only_include_lastGood_not_main_site_static_list()
+    {
+        var pool = new GitHubIpPool();
+
+        // 子域名池无 lastGood：无可探目标，不拿主站静态段白探。
+        Assert.Empty(pool.GetProbeTargets("raw.githubusercontent.com", 3, 0));
+
+        // 有 lastGood：每轮只探这一个动态地址。
+        pool.MarkGood("raw.githubusercontent.com", "185.199.108.133");
+        Assert.Equal(["185.199.108.133"], pool.GetProbeTargets("raw.githubusercontent.com", 3, 0));
+
+        // 主站：静态段轮转不变（3 个/轮，与既有行为一致）。
+        var mainTargets = pool.GetProbeTargets("github.com", 3, 0);
+        Assert.Equal(3, mainTargets.Count);
+        Assert.Equal(3, mainTargets.Distinct(StringComparer.Ordinal).Count());
+    }
+
+    /// <summary>
     /// GetKnownHosts 暴露已建池域名（体检器据此知道该探哪些池）；
     /// PoolFor 并发首访不竞态（多连接同时建同一子域池）。
     /// </summary>

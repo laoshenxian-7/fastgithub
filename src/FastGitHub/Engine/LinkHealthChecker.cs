@@ -21,9 +21,9 @@ public sealed class LinkHealthChecker : IDisposable
     private const int ProbePort = 443;
 
     /// <summary>
-    /// 每轮体检的 IP 数（空闲时）。4 轮 × 30s = 2 分钟探遍 12 个候选，
+    /// 每轮体检的 IP 数（空闲时，仅主站池）。4 轮 × 30s = 2 分钟探遍 12 个候选，
     /// 远小于质量分 TTL（6 分钟），坏窗口翻好的瞬间池里总有新鲜数据。
-    /// 且同一时刻并发探测所有活跃域名池，总量 = 活跃域名数 × perCycle。
+    /// 子域名池每轮至多探 1 个（只探 lastGood 动态地址，见 GitHubIpPool.GetProbeTargets）。
     /// </summary>
     private const int IdlePerCycle = 3;
 

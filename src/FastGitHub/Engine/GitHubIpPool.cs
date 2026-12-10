@@ -129,9 +129,14 @@ public sealed class GitHubIpPool
     /// 所以相邻两轮的窗口首尾相接、严丝合缝平铺候选池：ceil(N/count) 轮必探遍全部 IP。
     /// 忙时 count 降到 2 也照样全覆盖——N=12 时 6 轮 × 30s = 3 分钟 &lt; 6 分钟质量分 TTL，
     /// 高峰期整池不会在轮完之前过期。
+    /// 主站之外的域名（子域名）只探 lastGood 一个动态地址：它们的候选列表借的是
+    /// 主站静态段，那些 IP 不提供子域服务（GET / 必 404），拿子域 SNI 探是注定失败
+    /// 的白造流量。
     /// </summary>
     public IReadOnlyList<string> GetProbeTargets(string host, int count, int round)
-        => PoolFor(host).GetProbeTargets(count, round);
+        => PoolFor(host).GetProbeTargets(
+            string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase),
+            count, round);
 
     /// <summary>兼容入口：主站池。</summary>
     public IReadOnlyList<string> GetProbeTargets(int count, int round)
@@ -248,8 +253,19 @@ public sealed class GitHubIpPool
             }
         }
 
-        public IReadOnlyList<string> GetProbeTargets(int count, int round)
+        public IReadOnlyList<string> GetProbeTargets(bool isMainSite, int count, int round)
         {
+            if (!isMainSite)
+            {
+                // 子域名池：候选列表借的是主站静态段，那些 IP 不提供子域服务——
+                // 拿子域 SNI 探它们 GET / 必 404，注定失败还白造流量。真正值得复验的
+                // 只有动态解析出来的 lastGood（它死了下次连接会重新 DoH 解析自愈）。
+                lock (_gate)
+                {
+                    return _lastGood is null ? Array.Empty<string>() : [_lastGood];
+                }
+            }
+
             var all = GetCandidates();
             if (all.Count == 0)
             {
