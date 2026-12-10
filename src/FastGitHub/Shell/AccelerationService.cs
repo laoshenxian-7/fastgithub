@@ -325,28 +325,33 @@ public sealed class AccelerationService : IDisposable
     {
         // 不依赖 IsAccelerating 标志：崩溃护栏可能已把它置 false 但进程仍在跑，
         // 只要 _proxy 还在就得走完整关闭流水线（还原注册表/git + 释放监听与定时器）。
-        if (_proxy is not null)
+        //
+        // 无条件先抢 _opGate（不再以 _proxy 非空为前提）：_proxy 为空有两种情况——
+        // "从没开过"或"开过又停过"（收尾已完成），以及"开启流水线正在跑、还没走到
+        // _proxy = proxy 那一行"。只有拿到锁才能区分：锁在手里说明没有流水线在跑。
+        // 不做这个区分的话，"开过→停过→退出"这条最常见的路径虽然可安全释放 _resolver/_opGate，
+        // 也会被一并跳过、白扔两个托管资源。
+        //
+        // Dispose 通常在 UI 线程的 OnExit 里被调。不能同步死等 _opGate：
+        // 后台开/关流水线可能仍持有信号量（git 进程、系统代理刷新，秒级），
+        // 同步 Wait 会把退出流程永久挂死。给一个超时兜底：2s 内拿到锁就走完整
+        // 关闭流水线；拿不到（后台还在收尾）就放弃等待，避免进程退出被卡住。
+        if (_opGate.Wait(TimeSpan.FromSeconds(2)))
         {
-            // Dispose 通常在 UI 线程的 OnExit 里被调。不能同步死等 _opGate：
-            // 后台开/关流水线可能仍持有信号量（git 进程、系统代理刷新，秒级），
-            // 同步 Wait 会把退出流程永久挂死。给一个超时兜底：2s 内拿到锁就走完整
-            // 关闭流水线；拿不到（后台还在收尾）就放弃等待，避免进程退出被卡住。
-            if (_opGate.Wait(TimeSpan.FromSeconds(2)))
+            try
             {
-                try
-                {
-                    StopAcceleratingCore();
-                }
-                finally
-                {
-                    _opGate.Release();
-                }
-
-                // 正常路径：锁已回到自己手里，后台流水线不再持有，安全释放。
-                _opGate.Dispose();
-                _resolver.Dispose();
-                return;
+                // _proxy 为空时是纯空转（StopAcceleratingCore 内部按 IsAccelerating 守卫）。
+                StopAcceleratingCore();
             }
+            finally
+            {
+                _opGate.Release();
+            }
+
+            // 正常路径：锁已回到自己手里，后台流水线不再持有，安全释放。
+            _opGate.Dispose();
+            _resolver.Dispose();
+            return;
         }
 
         // 超时没拿到锁：后台开/关流水线（StartAcceleratingAsync/StopAcceleratingAsync）仍持

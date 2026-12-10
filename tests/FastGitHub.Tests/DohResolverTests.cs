@@ -201,6 +201,80 @@ public sealed class DohResolverTests
         await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
     }
 
+    /// <summary>回归 P3-1：所有端点都在冷却时，半开探测必须挑"剩余冷却最浅"的端点
+    /// （最先失败、最可能已恢复的那个），而不是冷却最深者。</summary>
+    [Fact]
+    public async Task Half_open_probe_picks_shallowest_cooldown_endpoint()
+    {
+        // 第一轮：两个端点全失败，但 B 晚 50ms 才失败 → B 的冷却更深。
+        var handler = new SkewedCascadeHandler(bDelay: TimeSpan.FromMilliseconds(50));
+        var endpointA = new DohEndpoint("A", "a.example", ["10.0.0.1"], DohTransport.DnsJsonPost);
+        var endpointB = new DohEndpoint("B", "b.example", ["10.0.0.2"], DohTransport.DnsJsonPost);
+        var resolver = new DohResolver(
+            _ => new HttpClient(handler),
+            [endpointA, endpointB],
+            failureCooldown: TimeSpan.FromMinutes(5));
+
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("raw.githubusercontent.com"));
+
+        handler.Recovered = true; // 只有冷却最浅的 A 恢复，B 仍不可用。
+
+        var ips = await resolver.ResolveAsync("raw.githubusercontent.com");
+
+        // 挑中冷却最浅的 A：半开探测成功、解除冷却并返回答案。
+        // 旧实现 OrderByDescending 会挑冷却最深的 B，B 再次失败 → 整体抛 DohResolveException。
+        Assert.Equal(["185.199.108.133"], ips);
+    }
+
+    /// <summary>回归 P3-1：端点列表为空时不得在挑半开端点处抛 InvalidOperationException，
+    /// 而应走正常的"解析失败"路径（DohResolveException）。</summary>
+    [Fact]
+    public async Task Empty_endpoint_list_fails_with_resolve_exception_not_invalid_operation()
+    {
+        var handler = new FakeDohHandler(_ => Json(RawAnswer));
+        var resolver = new DohResolver(_ => NewClient(handler), [], failureCooldown: TimeSpan.FromMinutes(1));
+
+        var ex = await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
+
+        Assert.Contains("github.com", ex.Message);
+    }
+
+    /// <summary>未恢复时所有目标都抛传输异常，但 b.example 的目标先等 bDelay ——
+    /// 让两个端点的冷却截止时刻拉开确定差距，避免靠子毫秒时序决胜负。
+    /// 恢复后只有 A 能应答，B 仍然失败。</summary>
+    private sealed class SkewedCascadeHandler : HttpMessageHandler
+    {
+        private readonly TimeSpan _bDelay;
+
+        public SkewedCascadeHandler(TimeSpan bDelay)
+        {
+            _bDelay = bDelay;
+        }
+
+        public bool Recovered { get; set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            bool isB = request.RequestUri!.Host is "b.example" or "10.0.0.2";
+            if (!Recovered)
+            {
+                if (isB)
+                {
+                    Thread.Sleep(_bDelay);
+                }
+
+                throw new HttpRequestException("endpoint down");
+            }
+
+            if (isB)
+            {
+                throw new HttpRequestException("B still down");
+            }
+
+            return Task.FromResult(Json(RawAnswer));
+        }
+    }
+
     /// <summary>前 budget 次请求抛传输异常，之后改返回固定应答——模拟端点"抖动后恢复"。</summary>
     private sealed class FailFirstHandler : HttpMessageHandler
     {

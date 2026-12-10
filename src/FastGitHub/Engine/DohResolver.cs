@@ -156,10 +156,13 @@ public sealed class DohResolver : IDnsLookup, IDisposable
 
         // 内置端点只剩 AliDNS 一个：它一旦被冷却，若冷却期内一律跳过，子域解析会整体 504。
         // 记录本轮是否所有端点都在冷却——那样就对冷却最浅的端点做一次"半开"探测。
+        // 端点列表为空（构造时传了空集合）时不进半开分支：没有候选可挑，挑 .First() 会抛。
         int coolingCount = order.Count(e => IsFailed(e.Name));
-        bool allCooling = coolingCount == order.Count;
+        bool allCooling = order.Count > 0 && coolingCount == order.Count;
+        // 升序 = 剩余冷却最短者优先：它最可能已恢复，探测成功的收益最高（之前写成
+        // OrderByDescending，取的是冷却最深的端点，与"挑冷却最浅"的意图正好相反）。
         DohEndpoint? halfOpen = allCooling
-            ? order.OrderByDescending(e => CoolDownRemaining(e.Name)).First()
+            ? order.OrderBy(e => CoolDownRemaining(e.Name)).First()
             : null;
 
         foreach (var endpoint in order)

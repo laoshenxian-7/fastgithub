@@ -22,8 +22,8 @@ public sealed class LinkHealthChecker : IDisposable
 
     /// <summary>
     /// 忙时（活跃隧道 ≥2）每 30s 仍探的 IP 数。忙时降到 1 个会让 12 个候选一轮走 6 分钟、
-    /// 撞上质量分 TTL（6 分钟）导致高峰期整池过期；2 个让一轮缩到 3 分钟，留足余量。
-    /// 轮换步长仍按空闲节奏（_perCycle）前进，只让实际探测数随忙闲变化。
+    /// 撞上质量分 TTL（6 分钟）导致高峰期整池过期；2 个让一轮缩到 3 分钟，留足余量
+    /// （轮换步长恒等于本轮探测数，窗口平铺候选池，6 轮必探遍 12 个）。
     /// </summary>
     private const int BusyPerCycle = 2;
 
@@ -130,13 +130,14 @@ public sealed class LinkHealthChecker : IDisposable
 
         try
         {
-            // 轮换计数先推进。忙闲两态用同一轮换步长 _perCycle，只让实际探测数随忙闲变化：
-            // 忙时每 30s 探 BusyPerCycle 个、12 个候选一轮 3 分钟，比探 1 个（一轮 6 分钟 >
-            // 质量分 TTL 6 分钟，无余量）快——高峰期整池不再在轮完之前就整体过期。
+            // 轮换计数先推进。忙闲两态只差"本轮探几个"，轮换步长恒等于本轮探测数
+            //（见 GitHubIpPool.GetProbeTargets），窗口因此首尾相接平铺候选池：
+            // 忙时每 30s 探 BusyPerCycle 个，12 个候选 6 轮必探遍（3 分钟 < 质量分 TTL 6 分钟），
+            // 高峰期整池不会在轮完之前就整体过期。
             int round = _round++;
             int perCycle = _isBusy() ? BusyPerCycle : _perCycle;
 
-            IReadOnlyList<string> targets = _ipPool.GetProbeTargets(perCycle, round, stride: _perCycle);
+            IReadOnlyList<string> targets = _ipPool.GetProbeTargets(perCycle, round);
             foreach (string ip in targets)
             {
                 await ProbeOneAsync(ip).ConfigureAwait(false);

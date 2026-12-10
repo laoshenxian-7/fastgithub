@@ -188,13 +188,15 @@ public sealed class GitHubIpPool
 
     /// <summary>
     /// 取本轮体检目标：从候选头部轮转取 count 个（round 递增实现轮换），
-    /// 保证每个 IP 每隔几轮都被探到，不偏向列表头部。
+    /// 不偏向列表头部。窗口长度恒等于起点步长（步长 = 本轮取几个），
+    /// 所以相邻两轮的窗口首尾相接、严丝合缝平铺候选池：ceil(N/count) 轮必探遍全部 IP。
+    /// 忙时 count 降到 2 也照样全覆盖——N=12 时 6 轮 × 30s = 3 分钟 &lt; 6 分钟质量分 TTL，
+    /// 高峰期整池不会在轮完之前过期。不能把步长和 count 解耦：步长 3、窗口 2 时
+    /// start 只在 0/3/6/9 上打转，位置 2/5/8/11 成为永久黑窗（每个周期漏探 1/3 候选）。
     /// </summary>
-    /// <param name="count">本轮实际探测的 IP 数。</param>
+    /// <param name="count">本轮实际探测的 IP 数（同时也是轮换步长）。</param>
     /// <param name="round">轮换计数（每 tick 递增）。</param>
-    /// <param name="stride">轮换步长（每轮前进几个位置）。与 count 解耦：忙时 count 降到 2、
-    /// 步长仍按空闲节奏前进，否则步长跟着变小会让轮换走不完整圈、部分 IP 长期探不到。</param>
-    public IReadOnlyList<string> GetProbeTargets(int count, int round, int? stride = null)
+    public IReadOnlyList<string> GetProbeTargets(int count, int round)
     {
         var all = GetCandidates();
         if (all.Count == 0)
@@ -202,9 +204,10 @@ public sealed class GitHubIpPool
             return Array.Empty<string>();
         }
 
-        int step = Math.Max(1, stride ?? count);
-        int take = Math.Min(count, all.Count);
-        int start = (round * step) % all.Count;
+        // 探测数即步长：窗口 [start, start+take) 与下一轮起点连续，平铺整个池。
+        // take 夹在 [1, N]：count > N 时一轮就探遍全池，此时步长取 N（轮换无意义但无害）。
+        int take = Math.Clamp(count, 1, all.Count);
+        int start = (int)((long)round * take % all.Count);
         var targets = new List<string>(take);
         for (int i = 0; i < take; i++)
         {

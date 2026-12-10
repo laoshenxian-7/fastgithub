@@ -807,20 +807,36 @@ public sealed class LocalProxy : IDisposable
             {
                 raceCts.Cancel(); // 立即取消其余在途连接（参照 FastGithub）。
                 // 取消只作用于"仍在途"的任务（它们的 catch 会自行释放 socket）。
-                // 已经连上、只是没抢到 WhenAny 头名的落选者持有的是活 socket，
-                // 这里必须显式释放，否则随任务对象被丢弃而泄漏。
+                // 已经连上、只是没抢到 WhenAny 头名的落选者持有的是活 socket，必须显式释放，
+                // 否则随任务对象被丢弃而泄漏、等 GC finalizer 回收。
+                //
+                // 不能只对"此刻已完成的"落选者取 Client：落选者完全可能在检查之后才完成
+                //（raceCts.Cancel() 刚到、ConnectAsync 的状态机 continuation 还没跑；或者
+                // 取消后握手仍在途），检查-then-await 的窗口一漏就是一个活 TcpClient。
+                // 所以先等全部落选者收尾再逐个释放。等待代价有界：取消已发出，在途
+                // ConnectAsync 会立刻抛 OCE；即使某次取消不生效，任务内的 linked.CancelAfter
+                // 也保证它在 _connectTimeout（默认 1s）内结束。
+                try
+                {
+                    await Task.WhenAll(remaining).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // 落选者被取消/连接异常都会让 WhenAll 抛（OCE 等）：各自的 task 内 catch
+                    // 已经释放了 socket、返回值也是 (null,null)，这里只等收尾，异常不必外传。
+                }
+
                 foreach (Task<(TcpClient? Client, string? Ip)> other in remaining)
                 {
-                    if (other.IsCanceled)
+                    if (other.IsCanceled || !other.IsCompletedSuccessfully)
                     {
-                        continue; // 被外层 ct 取消：任务内 catch 已释放 socket，await 会抛 OCE。
+                        // 取消/异常收尾：任务内 catch 已释放 socket（await 它反而会抛 OCE）。
+                        continue;
                     }
 
-                    if (other.IsCompleted)
-                    {
-                        (TcpClient? loserClient, _) = await other;
-                        loserClient?.Dispose();
-                    }
+                    // 走到这里说明它真的连上了却落选——活 socket 在这里释放。
+                    (TcpClient? loserClient, _) = other.Result;
+                    loserClient?.Dispose();
                 }
 
                 return result;

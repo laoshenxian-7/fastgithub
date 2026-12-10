@@ -93,4 +93,71 @@ public sealed class GitHubIpPoolTests
         all.UnionWith(r2);
         Assert.Equal(9, all.Count);
     }
+
+    /// <summary>
+    /// 回归 P2-1（第四轮 stride 解耦引入）：忙时 LinkHealthChecker 传的是 count=BusyPerCycle=2。
+    /// 若轮换步长与 count 脱钩（曾传 stride=_perCycle=3），start 只在 0/3/6/9 上打转，
+    /// 窗口 {0,1}/{3,4}/{6,7}/{9,10} 让位置 2/5/8/11 成为永久黑窗——12 个候选里有 4 个
+    /// 一次都探不到，整池 60/60 tick 都有过期项。这里按忙时实参连续跑 12 轮（两圈），
+    /// 断言窗口首尾相接平铺、且 12 个静态候选全部被探到。
+    /// </summary>
+    [Fact]
+    public void GetProbeTargets_busy_count_two_covers_all_candidates_within_six_rounds()
+    {
+        var pool = new GitHubIpPool();
+        var all = pool.GetCandidates();
+        const int busyPerCycle = 2; // 与 LinkHealthChecker.BusyPerCycle 一致。
+
+        var probed = new HashSet<string>(StringComparer.Ordinal);
+        const int rounds = 12; // 两整圈，覆盖"再往后也不会漏"的稳定性。
+        for (int round = 0; round < rounds; round++)
+        {
+            var targets = pool.GetProbeTargets(busyPerCycle, round);
+
+            // 本轮正好探 count 个。
+            Assert.Equal(busyPerCycle, targets.Count);
+
+            // 窗口必须与下一轮首尾相接（起点每轮前进 count），而不是固定步长跳着扫。
+            for (int i = 0; i < busyPerCycle; i++)
+            {
+                Assert.Equal(all[(round * busyPerCycle + i) % all.Count], targets[i]);
+            }
+
+            probed.UnionWith(targets);
+        }
+
+        // 全覆盖：12 个静态候选一个不漏（前 6 轮即已铺满，后 6 轮重复同一顺序）。
+        Assert.Equal(all.Count, probed.Count);
+        Assert.All(all, ip => Assert.Contains(ip, probed));
+    }
+
+    /// <summary>空闲时 count=3 同样必须覆盖全池：12 个候选 4 轮探遍。</summary>
+    [Fact]
+    public void GetProbeTargets_idle_count_three_covers_all_candidates_within_four_rounds()
+    {
+        var pool = new GitHubIpPool();
+        var all = pool.GetCandidates();
+
+        var probed = new HashSet<string>(StringComparer.Ordinal);
+        for (int round = 0; round < 4; round++)
+        {
+            probed.UnionWith(pool.GetProbeTargets(3, round));
+        }
+
+        Assert.Equal(all.Count, probed.Count);
+        Assert.All(all, ip => Assert.Contains(ip, probed));
+    }
+
+    /// <summary>count 大于池容量时一轮探遍全池，不抛越界、不重复。</summary>
+    [Fact]
+    public void GetProbeTargets_count_larger_than_pool_takes_whole_pool_once()
+    {
+        var pool = new GitHubIpPool();
+        var all = pool.GetCandidates();
+
+        var targets = pool.GetProbeTargets(all.Count + 5, 3);
+
+        Assert.Equal(all.Count, targets.Count);
+        Assert.Equal(all.Count, targets.Distinct(StringComparer.Ordinal).Count());
+    }
 }
