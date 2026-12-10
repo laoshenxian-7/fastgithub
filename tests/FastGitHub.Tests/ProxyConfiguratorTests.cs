@@ -169,7 +169,7 @@ public sealed class ActiveStateFileTests : IDisposable
     [Fact]
     public void Write_then_read_round_trips_the_restore_payload()
     {
-        var file = new ActiveStateFile(_path);
+        var file = new ActiveStateFile(_path) { LegacyPath = Path.Combine(_dir, "legacy-active.json") };
         var original = new SystemProxyState(0, "http://old-proxy:3128", "localhost", "http://old.pac");
         file.Write(18080, original);
 
@@ -181,6 +181,28 @@ public sealed class ActiveStateFileTests : IDisposable
 
         file.Clear();
         Assert.Null(file.TryRead());
+    }
+
+    /// <summary>迁移兼容：主路径缺失时回退读旧版本（%AppData%）的 active.json——
+    /// 升级后进程在写新文件前崩溃，崩溃恢复仍能拿到还原载荷。</summary>
+    [Fact]
+    public void TryRead_falls_back_to_legacy_path_when_main_path_missing()
+    {
+        var legacy = Path.Combine(_dir, "legacy-active.json");
+        var original = new SystemProxyState(0, "http://old-proxy:3128", "localhost", "http://old.pac");
+        // 用一个 LegacyPath 指向别处的实例把载荷写进 legacy 文件（模拟旧版本留下的文件）。
+        new ActiveStateFile(legacy) { LegacyPath = Path.Combine(_dir, "unused-legacy.json") }
+            .Write(18081, original);
+
+        var file = new ActiveStateFile(Path.Combine(_dir, "no-such.json"))
+        {
+            LegacyPath = legacy,
+        };
+
+        ActiveState? state = file.TryRead();
+        Assert.NotNull(state);
+        Assert.Equal(18081, state!.Port);
+        Assert.Equal(original, state.Proxy);
     }
 
     [Fact]

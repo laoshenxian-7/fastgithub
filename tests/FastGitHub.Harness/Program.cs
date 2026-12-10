@@ -131,8 +131,7 @@ internal static class Program
         var svc = new AccelerationService();
         string originalAuto = AutoCfg();
         string originalSrv = ProxySrv();
-        string activePath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FastGitHub", "active.json");
+        string activePath = ActiveStateFile.DefaultPath;
         Console.WriteLine($"[INFO] 原值: AutoConfigUrl='{originalAuto}' ProxyServer='{originalSrv}'");
 
         // ---------- 1. 开启 ----------
@@ -183,7 +182,6 @@ internal static class Program
         Check(PortIdle(), "关闭后端口无监听", "端口仍在监听");
 
         // ---------- 3. 崩溃恢复（模拟：标记指向 18081 + 注册表指 18081 → RecoverIfStale） ----------
-        string appData = Path.GetDirectoryName(activePath)!;
         using (var wk = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
         {
             wk.SetValue("AutoConfigUrl", "http://127.0.0.1:18081/proxy.pac", Microsoft.Win32.RegistryValueKind.String);

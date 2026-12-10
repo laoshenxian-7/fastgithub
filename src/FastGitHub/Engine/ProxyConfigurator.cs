@@ -130,18 +130,23 @@ public sealed class ProxyConfigurator
 
 /// <summary>
 /// 半开状态标记：写注册表/git 之前持久化完整还原载荷，进程崩溃也能在下次启动时恢复。
+/// 默认落在 exe 同目录（程序数据集中）；TryRead 兼容旧版本 %AppData%\FastGitHub\ 位置。
 /// </summary>
 public sealed class ActiveStateFile
 {
     private readonly string _path;
 
+    /// <summary>主路径：exe 同目录 active.json。</summary>
+    public static string DefaultPath => Path.Combine(AppContext.BaseDirectory, "active.json");
+
+    /// <summary>旧版本路径：%AppData%\FastGitHub\active.json（迁移期兼容读取）。可注入——测试隔离用。</summary>
+    public string LegacyPath { get; set; } =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FastGitHub", "active.json");
+
     public ActiveStateFile(string? path = null)
     {
-        _path = path ?? Path.Combine(SettingsStorePath(), "active.json");
+        _path = path ?? DefaultPath;
     }
-
-    private static string SettingsStorePath() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FastGitHub");
 
     public void Write(int port, SystemProxyState proxyBackup)
     {
@@ -150,7 +155,15 @@ public sealed class ActiveStateFile
             Port = port,
             Proxy = proxyBackup,
         };
-        AtomicWrite(_path, JsonSerializer.Serialize(state, Options));
+        try
+        {
+            AtomicWrite(_path, JsonSerializer.Serialize(state, Options));
+        }
+        catch (Exception)
+        {
+            // exe 同目录不可写：回退旧目录——崩溃恢复载荷必须落盘，否则进程崩了没人还原。
+            AtomicWrite(LegacyPath, JsonSerializer.Serialize(state, Options));
+        }
     }
 
     /// <summary>原子写入：先写临时文件再替换目标，避免中途被杀留下截断的 JSON。</summary>
@@ -177,20 +190,30 @@ public sealed class ActiveStateFile
 
     public ActiveState? TryRead()
     {
-        try
+        // 主路径（exe 同目录）优先；旧版本残留（%AppData%）兼容读取——
+        // 升级后进程若在写新文件前就崩了，崩溃恢复仍能读到旧载荷。
+        foreach (string candidate in new[] { _path, LegacyPath })
         {
-            if (!File.Exists(_path))
+            try
             {
-                return null;
-            }
+                if (!File.Exists(candidate))
+                {
+                    continue;
+                }
 
-            var payload = JsonSerializer.Deserialize<ActiveState>(File.ReadAllText(_path), Options);
-            return payload is { Port: > 0 } ? payload : null;
+                var payload = JsonSerializer.Deserialize<ActiveState>(File.ReadAllText(candidate), Options);
+                if (payload is { Port: > 0 })
+                {
+                    return payload;
+                }
+            }
+            catch (Exception)
+            {
+                // 单个路径读不动：试下一个。
+            }
         }
-        catch (Exception)
-        {
-            return null;
-        }
+
+        return null;
     }
 
     public void Clear()
