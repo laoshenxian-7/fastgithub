@@ -1,6 +1,7 @@
 bin/
 obj/
 publish/
+AGENTS.md
 *.user
 *.suo
 .vs/
