@@ -74,8 +74,11 @@ public partial class App : System.Windows.Application
                 }
                 catch (Exception)
                 {
-                    // 上次没成功关干净或端口不通时，启动仍要能进到托盘。
+                    // 持久失败（端口被占等）：SaveSettings 从 IsAccelerating 派生
+                    // LastEnabled（失败时必为 false）并落盘——否则每次开机都静默重试
+                    // 且无任何提示，用户无从得知为何"未加速"。
                     Dispatcher.Invoke(SyncUi);
+                    Dispatcher.Invoke(SaveSettings);
                 }
             }
         });

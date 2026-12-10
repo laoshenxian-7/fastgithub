@@ -152,7 +152,11 @@ public sealed class LinkHealthChecker : IDisposable
             // 降级为忙时降频：从"同时探全部池 × perCycle"降到"只探主站 × 2"。
             // 注意不再完全跳过：子域名连通性也要持续刷新。
             bool busy = _isBusy();
-            int perCycle = busy ? Math.Max(1, _perCycle / 2) : _perCycle;
+            // 下限 2（不是 1）：整数除法 _perCycle/2 在 _perCycle=3 时会得 1，
+            // 主站池扫完一圈要 12 轮 × 30s = 6 分钟，恰等于质量分 TTL——
+            // "坏窗口翻好时池里总有新鲜数据"的保证被削弱。Math.Min 夹回闲时值：
+            // 注入 perCycle<2 时忙时不该探得比闲时还多。
+            int perCycle = busy ? Math.Min(_perCycle, Math.Max(2, _perCycle / 2)) : _perCycle;
             IReadOnlyList<string> hosts = GetActiveHosts();
             var probes = new List<Task>(hosts.Count);
             foreach (string host in hosts)

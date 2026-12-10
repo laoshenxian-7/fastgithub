@@ -382,7 +382,9 @@ public sealed class LocalProxy : IDisposable
             if (verified.Count > 0)
             {
                 attempts.Value++;
-                (upstream, connectedIp) = await ConnectUpstreamAsync(verified, port, ct);
+                // 封顶 3：GetVerifiedCandidates 返回全部质量分新鲜的静态 IP（池全验证
+                // 后就是 12 个），坏窗口里串行白耗 ~12s 才轮到竞速，与竞速的设计意图相悖。
+                (upstream, connectedIp) = await ConnectUpstreamAsync(verified, port, ct, maxAttempts: 3);
             }
         }
 
@@ -934,7 +936,8 @@ public sealed class LocalProxy : IDisposable
 
     /// <summary>
     /// 逐个尝试候选 IP 直到打通一个。maxAttempts 封顶尝试数，避免主站串行试满
-    /// 十几个候选（每个 1s 超时）把首屏拖到十几秒；verified/preferred 阶段候选少，不限。
+    /// 十几个候选（每个 1s 超时）把首屏拖到十几秒；verified 分支传 3（池全验证后
+    /// 可达 12 个），preferred 单候选无需封顶。
     /// </summary>
     private async Task<(TcpClient? Client, string? Ip)> ConnectUpstreamAsync(
         IReadOnlyList<string> ips, int port, CancellationToken ct, int maxAttempts = int.MaxValue)

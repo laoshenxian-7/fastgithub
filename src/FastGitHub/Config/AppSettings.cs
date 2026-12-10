@@ -77,19 +77,37 @@ public sealed class SettingsStore
         }
     }
 
-    /// <summary>原子写入：先写临时文件再替换目标，避免中途被杀留下截断的 JSON。</summary>
+    /// <summary>原子写入：先写临时文件再替换目标，避免中途被杀留下截断的 JSON。
+    /// 写入/替换中途失败（磁盘满/被锁）时清掉截断的 .tmp 再上抛——与
+    /// ActiveStateFile.AtomicWrite 行为一致，不留垃圾文件。</summary>
     private static void AtomicWrite(string path, string content)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string tmp = path + ".tmp";
-        File.WriteAllText(tmp, content);
-        if (File.Exists(path))
+        try
         {
-            File.Replace(tmp, path, null);
+            File.WriteAllText(tmp, content);
+            if (File.Exists(path))
+            {
+                File.Replace(tmp, path, null);
+            }
+            else
+            {
+                File.Move(tmp, path);
+            }
         }
-        else
+        catch (Exception)
         {
-            File.Move(tmp, path);
+            try
+            {
+                File.Delete(tmp);
+            }
+            catch (Exception)
+            {
+                // 删不掉就算了，原异常继续上抛。
+            }
+
+            throw;
         }
     }
 }

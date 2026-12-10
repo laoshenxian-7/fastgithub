@@ -23,12 +23,19 @@ public partial class MainWindow : Window
 
         InitializeComponent();
 
-        // 设置窗口图标（任务栏显示）——保存为 .ico 格式，和托盘图标一致
+        // 设置窗口图标（任务栏显示）——保存为 .ico 格式，和托盘图标一致。
+        // BitmapCacheOption.OnLoad：解码时即把像素拷入内存，之后 dispose 流是安全的
+        //（默认惰性解码会持有流引用，构造函数结束流就没了，图标渲染空白/异常被吞）。
         var icon = TrayIcon.CreateIcon(Color.FromArgb(46, 168, 79));
         using var ms = new MemoryStream();
         icon.Save(ms);
         ms.Position = 0;
-        Icon = System.Windows.Media.Imaging.BitmapFrame.Create(ms);
+        var image = new System.Windows.Media.Imaging.BitmapImage();
+        image.BeginInit();
+        image.StreamSource = ms;
+        image.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+        image.EndInit();
+        Icon = image;
         icon.Dispose();
 
         PortBox.Text = settings.Port.ToString();
