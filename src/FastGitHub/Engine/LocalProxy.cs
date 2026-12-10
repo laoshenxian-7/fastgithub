@@ -391,8 +391,23 @@ public sealed class LocalProxy : IDisposable
         // 不做分片/重组，字节原样写出，证书校验与 TLS 指纹保持干净。
         if (leftover.Length > 0)
         {
-            await upstreamStream.WriteAsync(leftover, ct).ConfigureAwait(false);
-            await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await upstreamStream.WriteAsync(leftover, ct).ConfigureAwait(false);
+                await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 上游 socket 在"竞速连上"与"转发握手"之间的微秒窗口里被重置（GFW 见
+                // TLS 目标即杀的签名，耗时常为 0ms）：写 ClientHello 直接失败。区别于
+                // 传输中途的写故障，日志用专门 reason 标记，复盘时一眼可辨。吞掉异常——
+                // HandleAsync 的 catch 会再记一次，这里记完直接收尾。
+                if (isMainSite)
+                {
+                    LogAccess(host, false, sw.Elapsed.TotalMilliseconds, connectedIp, "上游socket连上即死(握手转发失败)");
+                }
+                return;
+            }
         }
 
         using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
