@@ -19,6 +19,15 @@ public sealed class LocalProxy : IDisposable
     private const int MaxHeadBytes = 32 * 1024;
 
     /// <summary>
+    /// 缓冲池（每桶最多留 8 个数组，超出归还的缓冲直接还给 GC）。
+    /// 不用 ArrayPool.Shared（默认每桶囤 50 个）：峰值 20 连接时 PumpAsync×2×64KB +
+    /// HeadReader×32KB 会把几 MB 常驻内存钉在池里；托盘工具流量是分钟级的，
+    /// 缓冲重新分配的 GC 压力远小于省下的常驻内存。缓冲大小不变，连接逻辑不变。
+    /// </summary>
+    private static readonly ArrayPool<byte> BufferPool =
+        ArrayPool<byte>.Create(maxArraysPerBucket: 8, maxArrayLength: 64 * 1024);
+
+    /// <summary>
     /// OriginalProxyServer 记为"用户原本走 PAC 脚本"的前缀标记（值形如 "pac=http://clash/pac"）。
     /// 与 AccelerationService 约定：AutoConfigUrl 有值就记这个形态，供兜底分支识别。
     /// </summary>
@@ -498,8 +507,9 @@ public sealed class LocalProxy : IDisposable
         }
 
         using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task toUpstream = PumpAsync(clientStream, upstreamStream, pumpCts.Token);
-        Task toClient = PumpAsync(upstreamStream, clientStream, pumpCts.Token);
+        using var watchdog = new IdleWatchdog(ct, _idleTimeout);
+        Task toUpstream = PumpAsync(clientStream, upstreamStream, watchdog, pumpCts.Token);
+        Task toClient = PumpAsync(upstreamStream, clientStream, watchdog, pumpCts.Token);
         try
         {
             Task done = await Task.WhenAny(toUpstream, toClient);
@@ -607,13 +617,13 @@ public sealed class LocalProxy : IDisposable
             _stream = stream;
             _idleTimeout = idleTimeout;
             _ct = ct;
-            _buffer = ArrayPool<byte>.Shared.Rent(MaxHeadBytes);
+            _buffer = BufferPool.Rent(MaxHeadBytes);
         }
 
         /// <summary>把租借的缓冲还给池（连接结束即调）。</summary>
         public void Dispose()
         {
-            ArrayPool<byte>.Shared.Return(_buffer);
+            BufferPool.Return(_buffer);
         }
 
         /// <summary>
@@ -747,49 +757,29 @@ public sealed class LocalProxy : IDisposable
 
     /// <summary>
     /// 单向搬运；对端关闭或长时间无数据即返回。
-    /// 用一个长生命周期 linked CTS + 看门狗实现空闲超时，不再每 64KB 重建 CTS/定时器
-    /// （大传输如 git clone 100MB 会产生上千次创建/注销）。读与写共享同一段空闲预算。
+    /// 空闲看门狗由两方向共用（IdleWatchdog）：每连接 1 个 Timer 而非 2 个，
+    /// 连接密集时 Timer 对象与线程池定时器压力减半。读与写共享同一段空闲预算。
     /// </summary>
-    private async Task PumpAsync(Stream source, Stream sink, CancellationToken ct)
+    private async Task PumpAsync(Stream source, Stream sink, IdleWatchdog watchdog, CancellationToken ct)
     {
         const int BufferSize = 64 * 1024;
-        const int WatchdogPeriodMs = 5000;
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-        // 长生命周期空闲令牌：仅在看门狗判定空闲超时、或外层 ct 取消时触发。
-        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        // 最后一次活动时刻（本轮读+写开始的时刻）。看门狗周期性检查，超过 _idleTimeout 即取消。
-        long lastActivityTicks = DateTime.UtcNow.Ticks;
-        using System.Threading.Timer watchdog = new(
-            _ =>
-            {
-                long elapsed = DateTime.UtcNow.Ticks - Volatile.Read(ref lastActivityTicks);
-                if (elapsed > _idleTimeout.Ticks)
-                {
-                    try
-                    {
-                        idle.Cancel();
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        // 传输已结束、令牌已释放，看门狗晚到一拍——忽略。
-                    }
-                }
-            },
-            null, WatchdogPeriodMs, WatchdogPeriodMs);
+        byte[] buffer = BufferPool.Rent(BufferSize);
+        // 本方向 IO 令牌：看门狗空闲超时 ∪ 上层故障取消（ RelayAsync 的 pumpCts）。
+        using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(watchdog.IdleToken, ct);
         try
         {
-            while (!idle.Token.IsCancellationRequested)
+            while (!ioCts.IsCancellationRequested)
             {
-                // 本轮读+写共享这一个空闲预算：从本轮开始计时，写挂住（对端不收数据）时
+                // 本轮读+写共享这一个预算：从本轮开始计时，写挂住（对端不收数据）时
                 // 同一段超时兜底取消，不依赖外层 ct 单独救写方向。
-                Volatile.Write(ref lastActivityTicks, DateTime.UtcNow.Ticks);
+                watchdog.Touch();
                 int read;
                 try
                 {
-                    read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), idle.Token).ConfigureAwait(false);
+                    read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), ioCts.Token).ConfigureAwait(false);
                     if (read > 0)
                     {
-                        await sink.WriteAsync(buffer.AsMemory(0, read), idle.Token).ConfigureAwait(false);
+                        await sink.WriteAsync(buffer.AsMemory(0, read), ioCts.Token).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException)
@@ -805,7 +795,56 @@ public sealed class LocalProxy : IDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            BufferPool.Return(buffer);
+        }
+    }
+
+    /// <summary>
+    /// 每连接一个的空闲看门狗（两 pump 方向共用）：任一方向有读写就刷新计时，
+    /// 超过 _idleTimeout 无任何活动则取消令牌拆隧道。共用后每连接 1 个 Timer
+    /// （旧实现每方向各一个）。语义不劣化：旧实现里"方向 A 静默但 B 活跃"时 A 的
+    /// 定时器照拆整条连接；共用后整条连接随任一方向活动而保活，只在真正全静默时拆。
+    /// </summary>
+    private sealed class IdleWatchdog : IDisposable
+    {
+        private const int WatchdogPeriodMs = 5000;
+
+        private readonly System.Threading.Timer _timer;
+        private readonly CancellationTokenSource _idle;
+        private long _lastActivityTicks;
+
+        public IdleWatchdog(CancellationToken ct, TimeSpan idleTimeout)
+        {
+            _idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _lastActivityTicks = DateTime.UtcNow.Ticks;
+            _timer = new System.Threading.Timer(
+                _ =>
+                {
+                    long elapsed = DateTime.UtcNow.Ticks - Volatile.Read(ref _lastActivityTicks);
+                    if (elapsed > idleTimeout.Ticks)
+                    {
+                        try
+                        {
+                            _idle.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // 传输已结束、令牌已释放，看门狗晚到一拍——忽略。
+                        }
+                    }
+                },
+                null, WatchdogPeriodMs, WatchdogPeriodMs);
+        }
+
+        /// <summary>本轮读+写开始时调用：刷新"最后活动"时刻。</summary>
+        public void Touch() => Volatile.Write(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
+
+        public CancellationToken IdleToken => _idle.Token;
+
+        public void Dispose()
+        {
+            _timer.Dispose();
+            _idle.Dispose();
         }
     }
 
