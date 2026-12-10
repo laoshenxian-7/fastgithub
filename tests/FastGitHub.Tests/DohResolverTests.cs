@@ -147,13 +147,17 @@ public sealed class DohResolverTests
     }
 
     /// <summary>回归 P2-5：唯一端点一次传输失败被冷却后，冷却期内仍要"半开"探测一次——
-    /// 否则内置仅 AliDNS 时一次抖动就让后续子域解析全 504 达 5 分钟。恢复后应解除冷却。</summary>
+    /// 否则内置仅 AliDNS 时一次抖动就让后续子域解析全 504 达 5 分钟。恢复后应解除冷却。
+    /// 显式注入单端点：测的是半开机制本身，内置端点清单增减不应改变本测试语义。</summary>
     [Fact]
     public async Task Cooldown_single_endpoint_still_half_open_probes_and_recovers()
     {
         // 第一次解析全程失败（域名 + 各 IP 直连都超时），之后端点恢复。
         var failFirst = new FailFirstHandler(3, () => Json(RawAnswer));
-        var resolver = new DohResolver(_ => new HttpClient(failFirst), failureCooldown: TimeSpan.FromMinutes(5));
+        var resolver = new DohResolver(
+            _ => new HttpClient(failFirst),
+            endpoints: [DohEndpoints.BuiltIn[0]],
+            failureCooldown: TimeSpan.FromMinutes(5));
 
         // 第一次失败 → 端点进入冷却。
         await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("raw.githubusercontent.com"));
@@ -164,6 +168,28 @@ public sealed class DohResolverTests
         Assert.Equal(["185.199.108.133"], ips);
 
         // 解除冷却后走缓存，不再发请求。
+        int afterRecovery = failFirst.RequestCount;
+        await resolver.ResolveAsync("raw.githubusercontent.com");
+        Assert.Equal(afterRecovery, failFirst.RequestCount);
+    }
+
+    /// <summary>双端点（当前内置 AliDNS + DNSPod）：两个端点都失败进入冷却后，冷却期内
+    /// 半开探测最浅的端点、恢复即解除——单端点被间歇性干扰时另一半接住解析。</summary>
+    [Fact]
+    public async Task Cooldown_both_endpoints_half_open_probes_and_recovers()
+    {
+        // 两个端点都失败 → 都进冷却。budget 取两端点全部 target 数（3+3），
+        // 否则一半失败额度被 AliDNS 用尽、DNSPod 首个 target 就直接成功测不到双冷却。
+        var failFirst = new FailFirstHandler(6, () => Json(RawAnswer));
+        var resolver = new DohResolver(_ => new HttpClient(failFirst), failureCooldown: TimeSpan.FromMinutes(5));
+
+        // 两个端点都失败 → 都进冷却。
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("raw.githubusercontent.com"));
+
+        // 冷却期内仍做半开探测并成功：恢复后走缓存，不再发请求。
+        var ips = await resolver.ResolveAsync("raw.githubusercontent.com");
+        Assert.Equal(["185.199.108.133"], ips);
+
         int afterRecovery = failFirst.RequestCount;
         await resolver.ResolveAsync("raw.githubusercontent.com");
         Assert.Equal(afterRecovery, failFirst.RequestCount);

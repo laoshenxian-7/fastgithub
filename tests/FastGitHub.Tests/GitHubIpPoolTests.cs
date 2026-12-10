@@ -160,4 +160,60 @@ public sealed class GitHubIpPoolTests
         Assert.Equal(all.Count, targets.Count);
         Assert.Equal(all.Count, targets.Distinct(StringComparer.Ordinal).Count());
     }
+
+    /// <summary>
+    /// 按域名分池隔离：子域名的 lastGood/质量分不得污染主站（主站与子域 IP 段不同，
+    /// 混池会把主站数据错派给子域）。MarkGood/ReportQuality 带域名时各池独立。
+    /// 子域 lastGood relaxed 可用（动态 IP 无体检门槛）；其 verified 为空——
+    /// CDN IP 不在静态官方 web 段里，主站静态池机制不覆盖子域（子域走 DNS/DoH 复用）。
+    /// </summary>
+    [Fact]
+    public void Domain_pools_are_isolated_from_main_site()
+    {
+        var pool = new GitHubIpPool();
+
+        // 子域名标记的 lastGood 与质量分，不应出现在主站池的 preferred/verified 里。
+        pool.MarkGood("raw.githubusercontent.com", "185.199.108.133");
+        pool.ReportQuality("raw.githubusercontent.com", "185.199.108.133", true, 100);
+
+        // 主站：无质量数据时 preferred 为空、verified 为空，lastGood 不被钉在首位。
+        Assert.Null(pool.GetPreferredIp("github.com"));
+        Assert.Empty(pool.GetVerifiedCandidates("github.com"));
+
+        // 子域名：relaxed preferred 有自己的数据；verified 为空（CDN IP 不在静态段）。
+        Assert.Equal("185.199.108.133", pool.GetPreferredIp("raw.githubusercontent.com", requireVerified: false));
+        Assert.Empty(pool.GetVerifiedCandidates("raw.githubusercontent.com"));
+
+        // 主站 MarkGood/ReportQuality 不泄漏到子域名池的 verified（主站静态 IP
+        // 也不在子域动态解析的意义里）。
+        pool.MarkGood("github.com", "140.82.112.3");
+        pool.ReportQuality("github.com", "140.82.112.3", true, 200);
+        Assert.Equal("185.199.108.133", pool.GetPreferredIp("raw.githubusercontent.com", requireVerified: false)); // 子域仍是自己的 lastGood
+        Assert.Equal("140.82.112.3", pool.GetPreferredIp("github.com"));
+        Assert.DoesNotContain("140.82.112.3", pool.GetVerifiedCandidates("raw.githubusercontent.com"));
+    }
+
+    /// <summary>
+    /// GetKnownHosts 暴露已建池域名（体检器据此知道该探哪些池）；
+    /// PoolFor 并发首访不竞态（多连接同时建同一子域池）。
+    /// </summary>
+    [Fact]
+    public void GetKnownHosts_reflects_created_pools_and_concurrent_creation_is_safe()
+    {
+        var pool = new GitHubIpPool();
+        Assert.Empty(pool.GetKnownHosts()); // 未访问任何域名时无池。
+
+        pool.MarkGood("github.com", "140.82.112.3"); // 主站建池。
+        _ = pool.GetCandidates("api.github.com");    // 子域首次访问建池。
+
+        var hosts = pool.GetKnownHosts();
+        Assert.Contains("github.com", hosts);
+        Assert.Contains("api.github.com", hosts);
+
+        // 并发建同一子域池不抛（Dictionary 并发写防护）。
+        var tasks = Enumerable.Range(0, 32).Select(_ => Task.Run(() =>
+            pool.ReportQuality("raw.githubusercontent.com", "185.199.108.133", true, 100)));
+        Task.WaitAll(tasks.ToArray());
+        Assert.Contains("raw.githubusercontent.com", pool.GetKnownHosts());
+    }
 }

@@ -313,12 +313,13 @@ public sealed class LocalProxy : IDisposable
         string? connectedIp = null;
         var sw = Stopwatch.StartNew();
 
-        // 体检确认可用的池 IP 优先：实测快 IP 比"上次连得上"的更可信——
-        // _lastGood 可能是系统 DNS 给的慢 IP（能连但跑不动），体检数据是此刻实测的。
-        // 仅主站生效——子域名 IP 段不同。
+        // 体检确认可用的池 IP 优先（仅主站）：实测快 IP 比"上次连得上"的更可信——
+        // 上次成功可能是系统 DNS 给的慢 IP（能连但跑不动），体检数据是此刻实测的。
+        // 主站有静态官方 IP 段兜底 + 后台体检；子域名（raw./api. 等）用的是 CDN 动态
+        // IP 段、静态池覆盖不到，走"系统 DNS/DoH 解析 + 上次成功 IP 复用"。
         if (isMainSite && port == 443 && _useIpPoolFallback)
         {
-            IReadOnlyList<string> verified = _ipPool.GetVerifiedCandidates();
+            IReadOnlyList<string> verified = _ipPool.GetVerifiedCandidates(host);
             if (verified.Count > 0)
             {
                 (upstream, connectedIp) = await ConnectUpstreamAsync(verified, port, ct);
@@ -326,24 +327,24 @@ public sealed class LocalProxy : IDisposable
         }
 
         // 体检数据未积累时，退回"上次连通过的 IP"（第二个标签页/再次打开秒开）。
-        // GetPreferredIp 只在 _lastGood 仍有新鲜体检记录时返回，而那个 IP 本就排在 verified
-        // 队首（GetVerifiedCandidates 已剔除它避免重复）——所以这里只补试"verified 全连不通
-        // 之后"的兜底，不会对同一 IP 串行试两遍、白等一个连接超时。preferred 为 null 就不进分支。
-        string? preferred = isMainSite && port == 443 ? _ipPool.GetPreferredIp() : null;
+        // 主站要求 lastGood 仍有新鲜体检记录（避免白试已失效地址）；子域名 relaxed——
+        // 它的 IP 来自动态解析，上次连通即够可信。preferred 为 null 就不进分支。
+        string? preferred = port == 443 && _useIpPoolFallback
+            ? _ipPool.GetPreferredIp(host, requireVerified: isMainSite)
+            : null;
         if (upstream is null && preferred is not null)
         {
             (upstream, connectedIp) = await ConnectUpstreamAsync([preferred], port, ct);
         }
 
-        // 主站：池候选（实测质量排序）提到系统 DNS 之前——系统 DNS 常给出
+        // 池候选（实测质量排序）提到系统 DNS 之前——系统 DNS 常给出
         // "能连但跑不动"的慢 IP（TCP 一通就被信任是之前冷启动卡 20s+ 的根因），
-        // 参照 FastGithub：永远从测速排序的候选里选，DNS 答案只补充候选池。
-        // 仅主站生效——子域名（raw. 等）是另一套 IP 段，套主站池会连错服务。
+        // 参照 FastGithub：永远从测速排序的候选里选，DNS 答案只补充候选池。仅主站。
         if (upstream is null && isMainSite && port == 443 && _useIpPoolFallback)
         {
             // 并发竞速：同时连全部候选、谁快用谁——坏窗口里 1-2s 出答案，串行
             // 试十几个候选每个 1s 超时会把首屏拖到十几秒。
-            (upstream, connectedIp) = await ConnectUpstreamRaceAsync(_ipPool.GetCandidates(), port, ct);
+            (upstream, connectedIp) = await ConnectUpstreamRaceAsync(_ipPool.GetCandidates(host), port, ct);
         }
 
         // 系统 DNS 优先（快），池候选全连不通时才用。
@@ -404,13 +405,19 @@ public sealed class LocalProxy : IDisposable
             return;
         }
 
-        // 只有主站的成功 IP 才记入池，供下次直接复用；子域名 IP 段不同，不污染池。
-        // 且只记入"体检确认过"的 IP：ConnectUpstreamAsync 只做 TCP 连通测试，
-        // Pages CDN 之类握手能过但对 github.com 404 的地址若被钉成 _lastGood，
-        // 阻断时段 web 段全断、CDN 可连时就会被钉死且不自愈。
-        if (connectedIp is not null && isMainSite && _ipPool.IsVerifiedFresh(connectedIp))
+        // 成功 IP 记入本域名池供下次复用。主站只记"体检确认过"的（只通 TCP 不算数，
+        // Pages CDN 之类握手能过但 404 的地址若被钉成 lastGood 会阻断自愈）；
+        // 子域名无体检门槛——它的 IP 来自动态解析，TCP 连通即记，复用价值大。
+        if (connectedIp is not null && port == 443 && _useIpPoolFallback)
         {
-            _ipPool.MarkGood(connectedIp);
+            if (isMainSite && !_ipPool.IsVerifiedFresh(host, connectedIp))
+            {
+                // 主站但无新鲜体检记录：交给候选池排序处理，不钉 lastGood。
+            }
+            else
+            {
+                _ipPool.MarkGood(host, connectedIp);
+            }
         }
 
         if (isMainSite)
@@ -418,16 +425,58 @@ public sealed class LocalProxy : IDisposable
             LogAccess(host, true, sw.Elapsed.TotalMilliseconds, connectedIp);
         }
 
+        // CONNECT：先把 ClientHello 预写给上游验活（写成功才回 200）——放在写 200 之前，
+        // 换 IP 重连对客户端才无感且可安全换。竞速连上 ≠ 此刻可用：TCP 通不代表握手活。
+        if (headers is null && leftover.Length > 0 && port == 443)
+        {
+            bool delivered = false;
+            try
+            {
+                await upstream.GetStream().WriteAsync(leftover, ct).ConfigureAwait(false);
+                await upstream.GetStream().FlushAsync(ct).ConfigureAwait(false);
+                delivered = true;
+            }
+            catch (Exception)
+            {
+                // 上游 socket 在"竞速连上"与"转发握手"之间的微秒窗口里被重置（GFW 见
+                // TLS 目标即杀的签名，耗时常为 0ms）：写 ClientHello 直接失败。
+                // 本连接内换池候选重连——窗口型干扰是间歇的，同一时刻总有窗口外的 IP。
+                var (retryClient, retryIp) =
+                    await TryReconnectAfterHandshakeDeath(host, port, connectedIp, leftover, ct);
+                if (retryClient is not null)
+                {
+                    upstream.Dispose(); // 旧连接让位（using 捕获的也是它，重复 Dispose 幂等安全）。
+                    upstream = retryClient;
+                    connectedIp = retryIp;
+                    delivered = true;
+                    if (isMainSite)
+                    {
+                        LogAccess(host, true, sw.Elapsed.TotalMilliseconds, connectedIp, "ClientHello换IP重连成功");
+                    }
+                }
+            }
+
+            if (!delivered)
+            {
+                upstream.Dispose();
+                if (isMainSite)
+                {
+                    LogAccess(host, false, sw.Elapsed.TotalMilliseconds, connectedIp, "上游socket连上即死(握手转发失败)");
+                }
+                return;
+            }
+        }
+
         using var _ = upstream;
         NetworkStream upstreamStream = upstream.GetStream();
 
         if (headers is null)
         {
-            await WriteRawAsync(clientStream, "HTTP/1.1 200 Connection Established\r\n\r\n");
-            // CONNECT 隧道建立后直接进入双向透传。
+            // ClientHello 已在上面预写并验活成功，此处直接宣告隧道建立、进入双向透传。
             // 不再对 ClientHello 做分片：该手法会把浏览器完整的 TLS 指纹拆包，
             // 反而触发 GitHub WAF 的 "Whoa there / invalid request" 滥用拦截，
             // 且在强阻断时段实测无效。字节原样转发，证书校验与 TLS 指纹都保持干净。
+            await WriteRawAsync(clientStream, "HTTP/1.1 200 Connection Established\r\n\r\n");
         }
         else
         {
@@ -446,29 +495,24 @@ public sealed class LocalProxy : IDisposable
 
             builder.Append($"Host: {host}{(port == 80 ? string.Empty : ":" + port)}").Append("\r\n\r\n");
             await WriteRawAsync(upstreamStream, builder.ToString());
-        }
 
-        // 头读取阶段顺带读到的剩余字节（POST body / CONNECT 后的 TLS ClientHello）必须原样
-        // 转发给上游：块状读已把它们收进缓冲，丢弃即截断请求或拆包 TLS 握手。
-        // 不做分片/重组，字节原样写出，证书校验与 TLS 指纹保持干净。
-        if (leftover.Length > 0)
-        {
-            try
+            // 普通 HTTP 的 leftover 是请求 body（请求头已发出，换 IP 重连无意义），原样转发。
+            if (leftover.Length > 0)
             {
-                await upstreamStream.WriteAsync(leftover, ct).ConfigureAwait(false);
-                await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                // 上游 socket 在"竞速连上"与"转发握手"之间的微秒窗口里被重置（GFW 见
-                // TLS 目标即杀的签名，耗时常为 0ms）：写 ClientHello 直接失败。区别于
-                // 传输中途的写故障，日志用专门 reason 标记，复盘时一眼可辨。吞掉异常——
-                // HandleAsync 的 catch 会再记一次，这里记完直接收尾。
-                if (isMainSite)
+                try
                 {
-                    LogAccess(host, false, sw.Elapsed.TotalMilliseconds, connectedIp, "上游socket连上即死(握手转发失败)");
+                    await upstreamStream.WriteAsync(leftover, ct).ConfigureAwait(false);
+                    await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
                 }
-                return;
+                catch (Exception ex)
+                {
+                    // body 转发失败（上游在收头后断开）：记真实原因收尾，与原行为一致。
+                    if (isMainSite)
+                    {
+                        LogAccess(host, false, sw.Elapsed.TotalMilliseconds, connectedIp, ex.Message);
+                    }
+                    return;
+                }
             }
         }
 
@@ -499,6 +543,56 @@ public sealed class LocalProxy : IDisposable
             // 上游真死的 IOException/SocketException 不受影响，照旧记日志。
         }
     }
+    /// <summary>
+    /// ClientHello 转发失败（上游"握手后即死"）后的本连接内换 IP 重连：
+    /// 对本域名池候选最多再试 3 个——连上后立刻重发 ClientHello，写成功才算接管
+    /// （ConnectAsync 只管 TCP，握手后即死的地址写 ClientHello 会立刻抛，正好拿写
+    /// 结果当活体验证：写成功 = 这个 IP 此刻没被杀）。返回接管的连接，由调用方
+    /// Dispose 旧连接并重赋值；全部失败返回 (null, null)。
+    /// </summary>
+    private async Task<(TcpClient? Client, string? Ip)> TryReconnectAfterHandshakeDeath(
+        string host, int port, string? deadIp,
+        ReadOnlyMemory<byte> leftover, CancellationToken ct)
+    {
+        if (port != 443 || !_useIpPoolFallback || leftover.Length == 0)
+        {
+            return (null, null);
+        }
+
+        // 重试顺序：本域名体检确认过的（最可能活），其次池候选（排除刚死的那个，避免白试）。
+        IReadOnlyList<string> retry = _ipPool.GetVerifiedCandidates(host);
+        retry = retry.Where(ip => !string.Equals(ip, deadIp, StringComparison.Ordinal)).ToList();
+        if (retry.Count == 0)
+        {
+            retry = _ipPool.GetCandidates(host)
+                .Where(ip => !string.Equals(ip, deadIp, StringComparison.Ordinal))
+                .Take(3)
+                .ToList();
+        }
+
+        foreach (string ip in retry.Take(3))
+        {
+            TcpClient? tcp = null;
+            try
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                linked.CancelAfter(_connectTimeout);
+                tcp = NewTcpClient();
+                await tcp.ConnectAsync(IPAddress.Parse(ip), port, linked.Token);
+                // 活体验证：ClientHello 写进去不抛才算这个 IP 此刻可用。
+                await tcp.GetStream().WriteAsync(leftover, ct).ConfigureAwait(false);
+                await tcp.GetStream().FlushAsync(ct).ConfigureAwait(false);
+                return (tcp, ip); // 旧连接由调用方 Dispose。
+            }
+            catch (Exception)
+            {
+                tcp?.Dispose(); // 这个 IP 也不通，试下一个。
+            }
+        }
+
+        return (null, null);
+    }
+
     /// <summary>
     /// 每连接一份的请求头读取器：块状读（不再逐字节），缓冲复用，
     /// 总头大小超过 32KB 直接 431 断开（防无界堆增长）。

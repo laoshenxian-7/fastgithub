@@ -61,9 +61,12 @@ public static class DohEndpoints
 {
     public static readonly IReadOnlyList<DohEndpoint> BuiltIn =
     [
-        // 仅保留 AliDNS：国内实测稳定。Cloudflare DoH（1.1.1.1/dns-query）在国内大部分地区
+        // 国内实测稳定的主端点。Cloudflare DoH（1.1.1.1/dns-query）在国内大部分地区
         // 被墙或严重丢包，作为兜底只会白等超时才切到 IP 池，已移除。
         new DohEndpoint("AliDNS", "dns.alidns.com", ["223.5.5.5", "223.6.6.6"], DohTransport.ResolveGet),
+        // 第二端点：腾讯 DNSPod（doh.pub）。两个端点都查询、都失败才抛——
+        // 单端点被间歇性干扰时另一半接住（此前单端点被冷却 5 分钟期间解析全断）。
+        new DohEndpoint("DNSPod", "doh.pub", ["1.12.12.12", "120.53.53.53"], DohTransport.DnsJsonPost),
     ];
 }
 
