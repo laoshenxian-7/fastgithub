@@ -376,9 +376,10 @@ public sealed class LocalProxy : IDisposable
         // 上次成功可能是系统 DNS 给的慢 IP（能连但跑不动），体检数据是此刻实测的。
         // 主站有静态官方 IP 段兜底 + 后台体检；子域名（raw./api. 等）用的是 CDN 动态
         // IP 段、静态池覆盖不到，走"系统 DNS/DoH 解析 + 上次成功 IP 复用"。
+        IReadOnlyList<string> verified = Array.Empty<string>();
         if (isMainSite && port == 443 && _useIpPoolFallback)
         {
-            IReadOnlyList<string> verified = _ipPool.GetVerifiedCandidates(host);
+            verified = _ipPool.GetVerifiedCandidates(host);
             if (verified.Count > 0)
             {
                 attempts.Value++;
@@ -407,15 +408,22 @@ public sealed class LocalProxy : IDisposable
         {
             // 并发竞速：同时连全部候选、谁快用谁——坏窗口里 1-2s 出答案，串行
             // 试十几个候选每个 1s 超时会把首屏拖到十几秒。
-            // preferred（lastGood）刚连不通：把它从竞速名单排除——它在候选里排最前，
-            // 留着只会让 attempts 虚高、同一 IP 白试两遍。
+            // 刚串行试过且全失败的 IP 不再并发重连：preferred（lastGood，排最前）
+            // 与 verified 分支试过的（前 3 个）——留着只会让 attempts 虚高、
+            // 同一 IP 白试两遍（与 preferred 同一排除理由）。
             IReadOnlyList<string> race = _ipPool.GetCandidates(host);
+            var tried = new HashSet<string>(StringComparer.Ordinal);
             if (preferred is not null)
             {
-                race = race
-                    .Where(ip => !string.Equals(ip, preferred, StringComparison.Ordinal))
-                    .ToList();
+                tried.Add(preferred);
             }
+
+            foreach (string ip in verified.Take(3))
+            {
+                tried.Add(ip);
+            }
+
+            race = race.Where(ip => !tried.Contains(ip)).ToList();
             attempts.Value++;
             (upstream, connectedIp) = await ConnectUpstreamRaceAsync(race, port, ct);
         }
@@ -442,7 +450,9 @@ public sealed class LocalProxy : IDisposable
         if (upstream is null && ips.Count > 0)
         {
             attempts.Value++;
-            (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct);
+            // 封顶 3：系统/DoH 解析都可能返回多个 A 记录（污染解析尤甚），
+            // 串行逐个试每个 1s，理论上可白耗十几秒才落下一层兜底。
+            (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct, maxAttempts: 3);
         }
 
         if (upstream is null)
@@ -452,7 +462,7 @@ public sealed class LocalProxy : IDisposable
             {
                 ips = await _dns.ResolveAsync(host, ct);
                 attempts.Value++;
-                (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct);
+                (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct, maxAttempts: 3);
             }
             catch (Exception)
             {
@@ -472,7 +482,17 @@ public sealed class LocalProxy : IDisposable
                 return;
             }
 
-            await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
+            // 客户端已走（写 504 时断开）：本地写入失败属正常噪声——包 try/catch
+            // 静默吞掉，冒到 HandleAsync catch 会被误记 FAILED/UpstreamDead，与
+            // "本地响应写入失败不记"的意图相悖（会造成同故障双行日志）。
+            try
+            {
+                await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
+            }
+            catch (Exception)
+            {
+            }
+
             _accessLogger.Log(host, AccessOutcome.Failed, sw.Elapsed.TotalMilliseconds, null, attempts.Value, AccessCategory.ConnectFailed);
             return;
         }
@@ -515,8 +535,10 @@ public sealed class LocalProxy : IDisposable
                         upstream = retryClient;
                         connectedIp = retryIp;
                         delivered = true;
-                        // 重连接管的新 IP 同样记入池（它刚被 ClientHello 写成功实测过活），
-                        // 不等体检器下轮补数据。
+                        // 重连接管的新 IP 尝试记入池（它刚被 ClientHello 写成功实测过活）：
+                        // 主站走 RecordGood 体检门槛——verified 来源的 IP（有质量记录）
+                        // 直接记录；回退名单来源的 IP 无体检记录则不钉 lastGood（证据标准
+                        // 与体检一致，防 Pages CDN 假阳性钉死自愈链）。
                         if (connectedIp is not null)
                         {
                             RecordGood(host, connectedIp, isMainSite);
@@ -551,7 +573,15 @@ public sealed class LocalProxy : IDisposable
             // 不再对 ClientHello 做分片：该手法会把浏览器完整的 TLS 指纹拆包，
             // 反而触发 GitHub WAF 的 "Whoa there / invalid request" 滥用拦截，
             // 且在强阻断时段实测无效。字节原样转发，证书校验与 TLS 指纹都保持干净。
-            await WriteRawAsync(clientStream, "HTTP/1.1 200 Connection Established\r\n\r\n");
+            // 客户端在宣告隧道建立的瞬间断开：本地写入失败属正常噪声，静默吞掉
+            //（冒到 HandleAsync catch 会被误记 FAILED/UpstreamDead）。
+            try
+            {
+                await WriteRawAsync(clientStream, "HTTP/1.1 200 Connection Established\r\n\r\n");
+            }
+            catch (Exception)
+            {
+            }
         }
         else
         {
