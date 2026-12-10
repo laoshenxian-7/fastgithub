@@ -162,6 +162,9 @@ public sealed class LocalProxy : IDisposable
     private async Task HandleAsync(TcpClient client, CancellationToken ct)
     {
         Interlocked.Increment(ref _activeConnections);
+        // 整次访问的计时器：catch 里靠它区分"上游握手后即死"（耗时极短）
+        // 与"长连接传输中途被拆"（耗时以秒计），两者异常消息一模一样。
+        Stopwatch sw = Stopwatch.StartNew();
         string? firstLine = null; // catch 里解析异常主机名用。
         try
         {
@@ -254,13 +257,40 @@ public sealed class LocalProxy : IDisposable
             string? host = TryExtractHost(firstLine);
             if (host is not null)
             {
-                LogAccess(host, false, 0, null, ex.Message);
+                LogAccess(host, false, 0, null, ClassifyRelayFailure(ex, sw.Elapsed.TotalMilliseconds));
             }
         }
         finally
         {
             Interlocked.Decrement(ref _activeConnections);
         }
+    }
+
+    /// <summary>
+    /// 上游 socket 被复位后 Windows 报出的错误文本（GFW 见 TLS 目标即杀的签名）。
+    /// 读写两个方向的故障都带这句，异常本身分不出发生在哪个阶段。
+    /// </summary>
+    private const string UpstreamAbortSignature = "你的主机中的软件中止了一个已建立的连接";
+
+    /// <summary>连接建立后 2s 内就被拆掉才算"握手后即死"；更慢的失败是长连接中途抖动。</summary>
+    private const double HandshakeDeathWindowMs = 2000;
+
+    /// <summary>
+    /// 给 relay 冒泡上来的异常分类。上游 socket 常常收下 ClientHello 之后、PumpAsync
+    /// 首轮写数据时才被复位（与 RelayAsync 里 leftover 转发失败只差几毫秒），失败点落进
+    /// PumpAsync 的写、再冒泡到 HandleAsync 的通用 catch，日志只留裸异常消息，看不出
+    /// 它是"握手刚过就死"还是"跑了几十秒才断"。用本次访问耗时区分：耗时极短的 abort
+    /// 签名异常统一标成专门 reason，其余（含所有非 abort 异常）照旧记原始消息。
+    /// </summary>
+    private static string ClassifyRelayFailure(Exception ex, double elapsedMs)
+    {
+        if (elapsedMs < HandshakeDeathWindowMs
+            && ex.Message.Contains(UpstreamAbortSignature, StringComparison.Ordinal))
+        {
+            return "上游socket握手后即死(pump首写失败)";
+        }
+
+        return ex.Message;
     }
 
     /// <summary>
