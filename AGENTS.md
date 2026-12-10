@@ -65,8 +65,8 @@ tests/
 - 只监听 `127.0.0.1`。默认端口 18080，被占用就顺延，最多试 20 个。
 - 只改 HKCU 的 `AutoConfigUrl`，`ProxyServer` 一个字都不能动（PAC 分流要把原手动代理接回非 GitHub 流量）。
 - 动注册表之前必须先把完整还原载荷写进 `%AppData%\FastGitHub\active.json`——这是崩溃兜底第 1 层，剩下两层（未处理异常时还原、启动时 `RecoverIfStale`）都依赖它。
-- DoH 端点只有 AliDNS（Cloudflare 在国内不通，已删）。端点失败有 5 分钟冷却，冷却期内仍做半开探测。
-- `access.log`（exe 同级目录）只记慢访问（≥5s）、504 失败、异常三类，超 2MB 截断重写。正常秒开不记。
+- DoH 端点 AliDNS + DNSPod 双端点互为备份（Cloudflare 在国内不通，已删）。端点失败有 5 分钟冷却，冷却期内仍做半开探测。
+- 访问日志（exe 同级目录）按天滚动写 `access-YYYYMMDD.log`，UTF-8 无 BOM：跨天换新文件，单文件超 2MB 转写 `access-YYYYMMDD-HHmm.log`（历史不清空），启动时删 7 天前的 `access-*.log`。只记失败（**全域名**：主站 + 子域名）、慢成功（≥5s）、换 IP 重连成功；正常秒开不记。行格式 `时间 域名 结果(OK/FAILED) 耗时ms [ip=..] attempts=批次+重连数 cat=分类 [reason=..]`，`cat` 落盘枚举名：FastOk/Slow/ConnectFailed/HandshakeDeath/UpstreamDead/Reconnected。
 
 ## 流程与文档
 

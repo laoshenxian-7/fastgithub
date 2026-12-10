@@ -43,6 +43,9 @@ public sealed class LocalProxy : IDisposable
 
     private readonly bool _useIpPoolFallback;
 
+    /// <summary>访问日志写入器：失败/慢访问全域名记录，按天轮转。</summary>
+    private readonly AccessLogger _accessLogger = new();
+
     /// <summary>后台链路体检器（仅池兜底启用时创建）：空闲时实测池内 IP，写回质量分。</summary>
     private LinkHealthChecker? _healthChecker;
 
@@ -257,7 +260,13 @@ public sealed class LocalProxy : IDisposable
             string? host = TryExtractHost(firstLine);
             if (host is not null)
             {
-                LogAccess(host, false, 0, null, ClassifyRelayFailure(ex, sw.Elapsed.TotalMilliseconds));
+                // relay 中途抛错的分类：上游 abort 签名 + 耗时极短 = 握手刚过就死；
+                // 其余记上游断开，原始异常消息进 reason 备查。
+                AccessCategory cat = ex.Message.Contains(UpstreamAbortSignature, StringComparison.Ordinal)
+                    && sw.Elapsed.TotalMilliseconds < HandshakeDeathWindowMs
+                    ? AccessCategory.HandshakeDeath
+                    : AccessCategory.UpstreamDead;
+                _accessLogger.Log(host, AccessOutcome.Failed, sw.Elapsed.TotalMilliseconds, null, 1, cat, ex.Message);
             }
         }
         finally
@@ -274,24 +283,6 @@ public sealed class LocalProxy : IDisposable
 
     /// <summary>连接建立后 2s 内就被拆掉才算"握手后即死"；更慢的失败是长连接中途抖动。</summary>
     private const double HandshakeDeathWindowMs = 2000;
-
-    /// <summary>
-    /// 给 relay 冒泡上来的异常分类。上游 socket 常常收下 ClientHello 之后、PumpAsync
-    /// 首轮写数据时才被复位（与 RelayAsync 里 leftover 转发失败只差几毫秒），失败点落进
-    /// PumpAsync 的写、再冒泡到 HandleAsync 的通用 catch，日志只留裸异常消息，看不出
-    /// 它是"握手刚过就死"还是"跑了几十秒才断"。用本次访问耗时区分：耗时极短的 abort
-    /// 签名异常统一标成专门 reason，其余（含所有非 abort 异常）照旧记原始消息。
-    /// </summary>
-    private static string ClassifyRelayFailure(Exception ex, double elapsedMs)
-    {
-        if (elapsedMs < HandshakeDeathWindowMs
-            && ex.Message.Contains(UpstreamAbortSignature, StringComparison.Ordinal))
-        {
-            return "上游socket握手后即死(pump首写失败)";
-        }
-
-        return ex.Message;
-    }
 
     /// <summary>
     /// 解析目标地址并打通隧道。headers 为 null 表示 CONNECT（只需回 200），
@@ -312,6 +303,7 @@ public sealed class LocalProxy : IDisposable
         TcpClient? upstream = null;
         string? connectedIp = null;
         var sw = Stopwatch.StartNew();
+        int attempts = 0; // 本请求试过的连接批次数 + 重连 IP 数（日志 attempts 字段）。
 
         // 体检确认可用的池 IP 优先（仅主站）：实测快 IP 比"上次连得上"的更可信——
         // 上次成功可能是系统 DNS 给的慢 IP（能连但跑不动），体检数据是此刻实测的。
@@ -322,6 +314,7 @@ public sealed class LocalProxy : IDisposable
             IReadOnlyList<string> verified = _ipPool.GetVerifiedCandidates(host);
             if (verified.Count > 0)
             {
+                attempts++;
                 (upstream, connectedIp) = await ConnectUpstreamAsync(verified, port, ct);
             }
         }
@@ -334,6 +327,7 @@ public sealed class LocalProxy : IDisposable
             : null;
         if (upstream is null && preferred is not null)
         {
+            attempts++;
             (upstream, connectedIp) = await ConnectUpstreamAsync([preferred], port, ct);
         }
 
@@ -344,6 +338,7 @@ public sealed class LocalProxy : IDisposable
         {
             // 并发竞速：同时连全部候选、谁快用谁——坏窗口里 1-2s 出答案，串行
             // 试十几个候选每个 1s 超时会把首屏拖到十几秒。
+            attempts++;
             (upstream, connectedIp) = await ConnectUpstreamRaceAsync(_ipPool.GetCandidates(host), port, ct);
         }
 
@@ -368,6 +363,7 @@ public sealed class LocalProxy : IDisposable
 
         if (upstream is null && ips.Count > 0)
         {
+            attempts++;
             (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct);
         }
 
@@ -377,6 +373,7 @@ public sealed class LocalProxy : IDisposable
             try
             {
                 ips = await _dns.ResolveAsync(host, ct);
+                attempts++;
                 (upstream, connectedIp) = await ConnectUpstreamAsync(ips, port, ct);
             }
             catch (Exception)
@@ -398,10 +395,7 @@ public sealed class LocalProxy : IDisposable
             }
 
             await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
-            if (isMainSite)
-            {
-                LogAccess(host, false, sw.Elapsed.TotalMilliseconds, null);
-            }
+            _accessLogger.Log(host, AccessOutcome.Failed, sw.Elapsed.TotalMilliseconds, null, attempts, AccessCategory.ConnectFailed);
             return;
         }
 
@@ -420,11 +414,6 @@ public sealed class LocalProxy : IDisposable
             }
         }
 
-        if (isMainSite)
-        {
-            LogAccess(host, true, sw.Elapsed.TotalMilliseconds, connectedIp);
-        }
-
         // CONNECT：先把 ClientHello 预写给上游验活（写成功才回 200）——放在写 200 之前，
         // 换 IP 重连对客户端才无感且可安全换。竞速连上 ≠ 此刻可用：TCP 通不代表握手活。
         if (headers is null && leftover.Length > 0 && port == 443)
@@ -441,28 +430,23 @@ public sealed class LocalProxy : IDisposable
                 // 上游 socket 在"竞速连上"与"转发握手"之间的微秒窗口里被重置（GFW 见
                 // TLS 目标即杀的签名，耗时常为 0ms）：写 ClientHello 直接失败。
                 // 本连接内换池候选重连——窗口型干扰是间歇的，同一时刻总有窗口外的 IP。
-                var (retryClient, retryIp) =
+                var (retryClient, retryIp, tried) =
                     await TryReconnectAfterHandshakeDeath(host, port, connectedIp, leftover, ct);
+                attempts += tried;
                 if (retryClient is not null)
                 {
                     upstream.Dispose(); // 旧连接让位（using 捕获的也是它，重复 Dispose 幂等安全）。
                     upstream = retryClient;
                     connectedIp = retryIp;
                     delivered = true;
-                    if (isMainSite)
-                    {
-                        LogAccess(host, true, sw.Elapsed.TotalMilliseconds, connectedIp, "ClientHello换IP重连成功");
-                    }
+                    _accessLogger.Log(host, AccessOutcome.Ok, sw.Elapsed.TotalMilliseconds, connectedIp, attempts, AccessCategory.Reconnected);
                 }
             }
 
             if (!delivered)
             {
                 upstream.Dispose();
-                if (isMainSite)
-                {
-                    LogAccess(host, false, sw.Elapsed.TotalMilliseconds, connectedIp, "上游socket连上即死(握手转发失败)");
-                }
+                _accessLogger.Log(host, AccessOutcome.Failed, sw.Elapsed.TotalMilliseconds, connectedIp, attempts, AccessCategory.HandshakeDeath);
                 return;
             }
         }
@@ -507,10 +491,7 @@ public sealed class LocalProxy : IDisposable
                 catch (Exception ex)
                 {
                     // body 转发失败（上游在收头后断开）：记真实原因收尾，与原行为一致。
-                    if (isMainSite)
-                    {
-                        LogAccess(host, false, sw.Elapsed.TotalMilliseconds, connectedIp, ex.Message);
-                    }
+                    _accessLogger.Log(host, AccessOutcome.Failed, sw.Elapsed.TotalMilliseconds, connectedIp, attempts, AccessCategory.UpstreamDead, ex.Message);
                     return;
                 }
             }
@@ -534,6 +515,12 @@ public sealed class LocalProxy : IDisposable
                 // 让它把对方剩余的数据送完——它自带空闲超时兜底，不会永久挂住。
                 await Task.WhenAll(toUpstream, toClient);
             }
+
+            // 慢成功（≥5s）落盘：正常秒开不记，但"全慢但没失败"的劣化趋势只有记下来才看得见。
+            if (sw.Elapsed.TotalMilliseconds >= 5000)
+            {
+                _accessLogger.Log(host, AccessOutcome.Ok, sw.Elapsed.TotalMilliseconds, connectedIp, attempts, AccessCategory.Slow);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -547,16 +534,16 @@ public sealed class LocalProxy : IDisposable
     /// ClientHello 转发失败（上游"握手后即死"）后的本连接内换 IP 重连：
     /// 对本域名池候选最多再试 3 个——连上后立刻重发 ClientHello，写成功才算接管
     /// （ConnectAsync 只管 TCP，握手后即死的地址写 ClientHello 会立刻抛，正好拿写
-    /// 结果当活体验证：写成功 = 这个 IP 此刻没被杀）。返回接管的连接，由调用方
-    /// Dispose 旧连接并重赋值；全部失败返回 (null, null)。
+    /// 结果当活体验证：写成功 = 这个 IP 此刻没被杀）。返回 (接管的连接, 新 IP,
+    /// 试过的 IP 数)；全部失败 Client 为 null，由调用方 Dispose 旧连接并记日志。
     /// </summary>
-    private async Task<(TcpClient? Client, string? Ip)> TryReconnectAfterHandshakeDeath(
+    private async Task<(TcpClient? Client, string? Ip, int Tried)> TryReconnectAfterHandshakeDeath(
         string host, int port, string? deadIp,
         ReadOnlyMemory<byte> leftover, CancellationToken ct)
     {
         if (port != 443 || !_useIpPoolFallback || leftover.Length == 0)
         {
-            return (null, null);
+            return (null, null, 0);
         }
 
         // 重试顺序：本域名体检确认过的（最可能活），其次池候选（排除刚死的那个，避免白试）。
@@ -570,8 +557,10 @@ public sealed class LocalProxy : IDisposable
                 .ToList();
         }
 
+        int tried = 0;
         foreach (string ip in retry.Take(3))
         {
+            tried++;
             TcpClient? tcp = null;
             try
             {
@@ -582,7 +571,7 @@ public sealed class LocalProxy : IDisposable
                 // 活体验证：ClientHello 写进去不抛才算这个 IP 此刻可用。
                 await tcp.GetStream().WriteAsync(leftover, ct).ConfigureAwait(false);
                 await tcp.GetStream().FlushAsync(ct).ConfigureAwait(false);
-                return (tcp, ip); // 旧连接由调用方 Dispose。
+                return (tcp, ip, tried); // 旧连接由调用方 Dispose。
             }
             catch (Exception)
             {
@@ -590,7 +579,7 @@ public sealed class LocalProxy : IDisposable
             }
         }
 
-        return (null, null);
+        return (null, null, tried);
     }
 
     /// <summary>
@@ -977,11 +966,6 @@ public sealed class LocalProxy : IDisposable
         return tcp;
     }
 
-    /// <summary>访问日志：只记慢访问（≥5s）、失败、异常（relay 中途抛错），
-    /// 落在程序 exe 同级目录 access.log，供事后复盘网络抖动与 IP 选择效果。</summary>
-    private static readonly object _logGate = new();
-    private static readonly string AccessLogPath = Path.Combine(AppContext.BaseDirectory, "access.log");
-
     /// <summary>从请求行粗提主机名（CONNECT github.com:443 / GET https://...），非 GitHub
     /// 域名返回 null。仅供异常日志过滤用。</summary>
     private static string? TryExtractHost(string? requestLine)
@@ -1022,36 +1006,6 @@ public sealed class LocalProxy : IDisposable
             || target.EndsWith(".githubusercontent.com", StringComparison.Ordinal)
             ? target
             : null;
-    }
-
-    /// <summary>记录规则：只记三类——慢访问（≥5s）、失败（504/全候选不通）、
-    /// 异常（relay 中途抛错）。正常秒开的访问不记，日志保持精简可读。</summary>
-    private static void LogAccess(string host, bool ok, double elapsedMs, string? ip, string? reason = null)
-    {
-        if (ok && elapsedMs < 5000 && reason is null)
-        {
-            return; // 正常秒开，不记。
-        }
-
-        try
-        {
-            lock (_logGate)
-            {
-                // 超过 2MB 截断重写，避免托盘程序长期运行把日志写爆。
-                if (File.Exists(AccessLogPath) && new FileInfo(AccessLogPath).Length > 2 * 1024 * 1024)
-                {
-                    File.WriteAllText(AccessLogPath, string.Empty);
-                }
-
-                File.AppendAllText(AccessLogPath,
-                    $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {host} {(ok ? "OK" : "FAILED")} {elapsedMs:F0}ms{(ip is null ? string.Empty : " ip=" + ip)}" +
-                    (reason is null ? string.Empty : $" reason={reason}") + "\n");
-            }
-        }
-        catch (Exception)
-        {
-            // 日志失败绝不影响代理本体。
-        }
     }
 
     /// <summary>系统代理用 PAC 分流：GitHub 相关域名走本程序加速（带 DIRECT 兜底），其余流量直连。</summary>
