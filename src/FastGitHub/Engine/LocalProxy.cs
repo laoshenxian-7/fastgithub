@@ -326,6 +326,14 @@ public sealed class LocalProxy : IDisposable
     private const double HandshakeDeathWindowMs = 2000;
 
     /// <summary>
+    /// 客户端侧事件标记（关标签页/中止下载导致客户端流读写失败）：与上游故障区分开，
+    /// 由 RelayAsync 收尾时吞掉不记日志——客户端已走，无可报告的上游事件。
+    /// </summary>
+    private sealed class ClientDisconnectedException : Exception
+    {
+    }
+
+    /// <summary>
     /// 每请求的尝试计数持有者：异步方法不能用 out 参数，用可变对象把
     /// RelayAsync 内部试过的连接批次/重连 IP 数传出到 HandleAsync 的失败日志。
     /// </summary>
@@ -620,8 +628,10 @@ public sealed class LocalProxy : IDisposable
 
         using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var watchdog = new IdleWatchdog(ct, _idleTimeout);
-        Task toUpstream = PumpAsync(clientStream, upstreamStream, watchdog, pumpCts.Token);
-        Task toClient = PumpAsync(upstreamStream, clientStream, watchdog, pumpCts.Token);
+        // 客户端是上行方向的源、下行方向的汇：客户端侧 IO 失败被 PumpAsync fault 成
+        // ClientDisconnectedException——客户端走了属正常噪声，收尾时吞掉不记日志。
+        Task toUpstream = PumpAsync(clientStream, upstreamStream, watchdog, pumpCts.Token, clientIsSource: true);
+        Task toClient = PumpAsync(upstreamStream, clientStream, watchdog, pumpCts.Token, clientIsSource: false);
         try
         {
             Task done = await Task.WhenAny(toUpstream, toClient);
@@ -650,6 +660,11 @@ public sealed class LocalProxy : IDisposable
             // 吞掉不冒泡到 HandleAsync（否则日志会记成 FAILED：那 10 条
             // "你的主机中的软件中止了一个已建立的连接"就是我们自己拆隧道拆出来的）。
             // 上游真死的 IOException/SocketException 不受影响，照旧记日志。
+        }
+        catch (ClientDisconnectedException)
+        {
+            // 客户端中途断开（关标签页/中止下载）：客户端侧事件，上游照常收尾，
+            // 不记 FAILED——否则客户端断开会被误记成上游死亡，污染 cat 聚合统计。
         }
     }
     /// <summary>
@@ -875,8 +890,11 @@ public sealed class LocalProxy : IDisposable
     /// 单向搬运；对端关闭或长时间无数据即返回。
     /// 空闲看门狗由两方向共用（IdleWatchdog）：每连接 1 个 Timer 而非 2 个，
     /// 连接密集时 Timer 对象与线程池定时器压力减半。读与写共享同一段空闲预算。
+    /// clientIsSource：客户端是源（上行方向）。客户端侧 IO 失败 fault 成
+    /// ClientDisconnectedException（客户端走了——正常噪声，不是上游故障）；
+    /// 上游侧失败原样上抛由 RelayAsync 记日志。
     /// </summary>
-    private async Task PumpAsync(Stream source, Stream sink, IdleWatchdog watchdog, CancellationToken ct)
+    private async Task PumpAsync(Stream source, Stream sink, IdleWatchdog watchdog, CancellationToken ct, bool clientIsSource)
     {
         const int BufferSize = 64 * 1024;
         byte[] buffer = BufferPool.Rent(BufferSize);
@@ -893,14 +911,36 @@ public sealed class LocalProxy : IDisposable
                 try
                 {
                     read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), ioCts.Token).ConfigureAwait(false);
-                    if (read > 0)
-                    {
-                        await sink.WriteAsync(buffer.AsMemory(0, read), ioCts.Token).ConfigureAwait(false);
-                    }
                 }
                 catch (OperationCanceledException)
                 {
-                    return; // 空闲超时、被取消或对端关闭。
+                    return; // 空闲超时或被取消。
+                }
+                catch (Exception) when (clientIsSource)
+                {
+                    // 读客户端流抛（客户端发 RST 等）：客户端侧事件。
+                    throw new ClientDisconnectedException();
+                }
+
+                // 读上游流抛：真上游故障，原样上抛记日志。
+
+                if (read > 0)
+                {
+                    try
+                    {
+                        await sink.WriteAsync(buffer.AsMemory(0, read), ioCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return; // 空闲超时或被取消。
+                    }
+                    catch (Exception) when (!clientIsSource)
+                    {
+                        // 写客户端流抛（客户端走了，如关标签页）：客户端侧事件。
+                        throw new ClientDisconnectedException();
+                    }
+
+                    // 写上游流抛：上游不收数据，原样上抛。
                 }
 
                 if (read <= 0)
