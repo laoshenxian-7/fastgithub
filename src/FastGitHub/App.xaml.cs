@@ -185,14 +185,20 @@ public partial class App : System.Windows.Application
     {
         _trimTimer?.Dispose();
         // 全程判空兜底：极早退出的路径（如单实例检查失败）这些部件可能还没赋值。
-        if (_parts.Acceleration is not null)
+        try
         {
-            SaveSettings();
-            _parts.Acceleration.Dispose();
+            if (_parts.Acceleration is not null)
+            {
+                SaveSettings();
+                _parts.Acceleration.Dispose(); // 内部还原注册表若抛异常，不能连累托盘/mutex 清理。
+            }
         }
-
-        _parts.Tray?.Dispose();
-        _instanceMutex?.Dispose();
+        finally
+        {
+            // Dispose 抛错也要清托盘图标、放 mutex——否则图标残留到重启。
+            _parts.Tray?.Dispose();
+            _instanceMutex?.Dispose();
+        }
         base.OnExit(e);
     }
 

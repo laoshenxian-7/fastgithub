@@ -111,14 +111,26 @@ public sealed class AccessLogger
             Path.Combine(_logDirectory, $"access-{today}.log"), append: true, _utf8);
     }
 
-    /// <summary>单文件超 2MB：改带时刻的新文件继续写（历史不清空）。</summary>
+    /// <summary>单文件超 2MB：改带时刻的新文件继续写（历史不清空）。
+    /// 同分钟第二次轮转时文件名追加序号——否则 append:false 会截断前一个文件的内容。</summary>
     private void RollLocked()
     {
         _writer?.Dispose();
         _writer = null;
         string stamp = DateTime.Now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture);
-        _writer = new StreamWriter(
-            Path.Combine(_logDirectory, $"access-{stamp}.log"), append: false, _utf8);
+        string path = Path.Combine(_logDirectory, $"access-{stamp}.log");
+        if (File.Exists(path))
+        {
+            int seq = 1;
+            while (File.Exists(Path.Combine(_logDirectory, $"access-{stamp}-{seq}.log")))
+            {
+                seq++;
+            }
+
+            path = Path.Combine(_logDirectory, $"access-{stamp}-{seq}.log");
+        }
+
+        _writer = new StreamWriter(path, append: false, _utf8);
         _currentBytes = 0;
     }
 

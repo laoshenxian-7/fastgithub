@@ -333,6 +333,22 @@ public sealed class LocalProxy : IDisposable
     }
 
     /// <summary>
+    /// 把连通的 IP 记入本域名池供下次复用。主站带体检新鲜度门槛——只通 TCP 不算数，
+    /// Pages CDN 之类握手能过但 404 的地址若被钉成 lastGood 会阻断自愈；子域名无
+    /// 体检门槛（IP 来自动态解析，TCP 连通即记，复用价值大）。重连接管的新 IP 也走这里。
+    /// </summary>
+    private void RecordGood(string host, string ip, bool isMainSite)
+    {
+        if (isMainSite && !_ipPool.IsVerifiedFresh(host, ip))
+        {
+            // 主站但无新鲜体检记录：交给候选池排序处理，不钉 lastGood。
+            return;
+        }
+
+        _ipPool.MarkGood(host, ip);
+    }
+
+    /// <summary>
     /// 解析目标地址并打通隧道。headers 为 null 表示 CONNECT（只需回 200），
     /// 否则是普通 HTTP 请求（需要把绝对地址改成原址形式再转发）。
     /// PAC 分流进来的都是 GitHub 域名，所以一律 DoH 取真实地址，不做"直连探测"
@@ -387,8 +403,17 @@ public sealed class LocalProxy : IDisposable
         {
             // 并发竞速：同时连全部候选、谁快用谁——坏窗口里 1-2s 出答案，串行
             // 试十几个候选每个 1s 超时会把首屏拖到十几秒。
+            // preferred（lastGood）刚连不通：把它从竞速名单排除——它在候选里排最前，
+            // 留着只会让 attempts 虚高、同一 IP 白试两遍。
+            IReadOnlyList<string> race = _ipPool.GetCandidates(host);
+            if (preferred is not null)
+            {
+                race = race
+                    .Where(ip => !string.Equals(ip, preferred, StringComparison.Ordinal))
+                    .ToList();
+            }
             attempts.Value++;
-            (upstream, connectedIp) = await ConnectUpstreamRaceAsync(_ipPool.GetCandidates(host), port, ct);
+            (upstream, connectedIp) = await ConnectUpstreamRaceAsync(race, port, ct);
         }
 
         // 系统 DNS 优先（快），池候选全连不通时才用。
@@ -453,14 +478,7 @@ public sealed class LocalProxy : IDisposable
         // 子域名无体检门槛——它的 IP 来自动态解析，TCP 连通即记，复用价值大。
         if (connectedIp is not null && port == 443 && _useIpPoolFallback)
         {
-            if (isMainSite && !_ipPool.IsVerifiedFresh(host, connectedIp))
-            {
-                // 主站但无新鲜体检记录：交给候选池排序处理，不钉 lastGood。
-            }
-            else
-            {
-                _ipPool.MarkGood(host, connectedIp);
-            }
+            RecordGood(host, connectedIp, isMainSite);
         }
 
         // CONNECT：先把 ClientHello 预写给上游验活（写成功才回 200）——放在写 200 之前，
@@ -479,16 +497,33 @@ public sealed class LocalProxy : IDisposable
                 // 上游 socket 在"竞速连上"与"转发握手"之间的微秒窗口里被重置（GFW 见
                 // TLS 目标即杀的签名，耗时常为 0ms）：写 ClientHello 直接失败。
                 // 本连接内换池候选重连——窗口型干扰是间歇的，同一时刻总有窗口外的 IP。
-                var (retryClient, retryIp, tried) =
-                    await TryReconnectAfterHandshakeDeath(host, port, connectedIp, leftover, ct);
-                attempts.Value += tried;
-                if (retryClient is not null)
+                try
                 {
-                    upstream.Dispose(); // 旧连接让位（using 捕获的也是它，重复 Dispose 幂等安全）。
-                    upstream = retryClient;
-                    connectedIp = retryIp;
-                    delivered = true;
-                    _accessLogger.Log(host, AccessOutcome.Ok, sw.Elapsed.TotalMilliseconds, connectedIp, attempts.Value, AccessCategory.Reconnected);
+                    var (retryClient, retryIp, tried) =
+                        await TryReconnectAfterHandshakeDeath(host, port, connectedIp, leftover, ct);
+                    attempts.Value += tried;
+                    if (retryClient is not null)
+                    {
+                        upstream.Dispose(); // 旧连接让位（using 捕获的也是它，重复 Dispose 幂等安全）。
+                        upstream = retryClient;
+                        connectedIp = retryIp;
+                        delivered = true;
+                        // 重连接管的新 IP 同样记入池（它刚被 ClientHello 写成功实测过活），
+                        // 不等体检器下轮补数据。
+                        if (connectedIp is not null)
+                        {
+                            RecordGood(host, connectedIp, isMainSite);
+                        }
+                        _accessLogger.Log(host, AccessOutcome.Ok, sw.Elapsed.TotalMilliseconds, connectedIp, attempts.Value, AccessCategory.Reconnected);
+                    }
+                }
+                catch (Exception)
+                {
+                    // 重连路径自身逃逸的异常（池内部故障等）：旧连接先释放再上抛——
+                    // using 声明在方法靠后处、不在本块作用域内，不释放的话 socket 只能
+                    // 等 GC finalizer，极端时短暂占用端口。
+                    upstream.Dispose();
+                    throw;
                 }
             }
 
