@@ -27,6 +27,8 @@ public sealed class DohResolverTests
 
     private static HttpClient NewClient(FakeDohHandler handler) => new(handler);
 
+    private static HttpClient NewClient(HttpMessageHandler handler) => new(handler);
+
     private static HttpResponseMessage Json(string body)
     {
         return new HttpResponseMessage(HttpStatusCode.OK)
@@ -142,5 +144,87 @@ public sealed class DohResolverTests
         var ex = await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
 
         Assert.Contains("github.com", ex.Message);
+    }
+
+    /// <summary>回归 P2-5：唯一端点一次传输失败被冷却后，冷却期内仍要"半开"探测一次——
+    /// 否则内置仅 AliDNS 时一次抖动就让后续子域解析全 504 达 5 分钟。恢复后应解除冷却。</summary>
+    [Fact]
+    public async Task Cooldown_single_endpoint_still_half_open_probes_and_recovers()
+    {
+        // 第一次解析全程失败（域名 + 各 IP 直连都超时），之后端点恢复。
+        var failFirst = new FailFirstHandler(3, () => Json(RawAnswer));
+        var resolver = new DohResolver(_ => new HttpClient(failFirst), failureCooldown: TimeSpan.FromMinutes(5));
+
+        // 第一次失败 → 端点进入冷却。
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("raw.githubusercontent.com"));
+
+        // 冷却期内第二次解析：唯一端点在冷却，必须仍做一次半开探测并成功解除冷却。
+        // （若冷却期一律跳过，这里会抛 DohResolveException。）
+        var ips = await resolver.ResolveAsync("raw.githubusercontent.com");
+        Assert.Equal(["185.199.108.133"], ips);
+
+        // 解除冷却后走缓存，不再发请求。
+        int afterRecovery = failFirst.RequestCount;
+        await resolver.ResolveAsync("raw.githubusercontent.com");
+        Assert.Equal(afterRecovery, failFirst.RequestCount);
+    }
+
+    /// <summary>半开探测仍失败时维持冷却：每次解析仍各探一次（不误报成功、也不永久放弃）。</summary>
+    [Fact]
+    public async Task Cooldown_single_endpoint_keeps_probing_while_still_failing()
+    {
+        var handler = new FakeDohHandler(_ => throw new HttpRequestException("still down"));
+        var resolver = new DohResolver(_ => NewClient(handler), failureCooldown: TimeSpan.FromMinutes(5));
+
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
+        int afterFirst = handler.Requests.Count;
+        Assert.True(afterFirst > 0);
+
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
+        // 第二次解析在冷却期仍做了半开探测（又发了一批请求），而不是直接跳过。
+        Assert.True(handler.Requests.Count > afterFirst);
+    }
+
+    /// <summary>半开探测拿到合法"无记录"应答（端点在线）也应解除冷却——下次解析回到正常路径。</summary>
+    [Fact]
+    public async Task Cooldown_single_endpoint_half_open_probe_sees_nodata_and_recovers()
+    {
+        // 第一次解析全程传输失败，之后端点一直返回合法 NODATA（Status=0、Answer 空）。
+        var resolver = new DohResolver(
+            _ => NewClient(new FailFirstHandler(3, () => Json("""{"Status":0,"Answer":[]}"""))),
+            failureCooldown: TimeSpan.FromMinutes(5));
+
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
+        // 第二次：半开探测收到 NODATA → 端点在线、解除冷却；无 A 记录故仍抛，但冷却已清。
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
+        // 第三次：端点已不在冷却，走正常路径（不再有冷却期跳过/半开的额外分支）。
+        await Assert.ThrowsAsync<DohResolveException>(() => resolver.ResolveAsync("github.com"));
+    }
+
+    /// <summary>前 budget 次请求抛传输异常，之后改返回固定应答——模拟端点"抖动后恢复"。</summary>
+    private sealed class FailFirstHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpResponseMessage> _recover;
+        private int _remaining;
+
+        public FailFirstHandler(int budget, Func<HttpResponseMessage> recover)
+        {
+            _remaining = budget;
+            _recover = recover;
+        }
+
+        public int RequestCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            if (_remaining > 0)
+            {
+                _remaining--;
+                throw new HttpRequestException("transient timeout");
+            }
+
+            return Task.FromResult(_recover());
+        }
     }
 }

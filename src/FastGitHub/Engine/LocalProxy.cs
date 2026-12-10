@@ -18,6 +18,12 @@ public sealed class LocalProxy : IDisposable
 {
     private const int MaxHeadBytes = 32 * 1024;
 
+    /// <summary>
+    /// OriginalProxyServer 记为"用户原本走 PAC 脚本"的前缀标记（值形如 "pac=http://clash/pac"）。
+    /// 与 AccelerationService 约定：AutoConfigUrl 有值就记这个形态，供兜底分支识别。
+    /// </summary>
+    public const string PacFallbackPrefix = "pac=";
+
     private readonly IDnsLookup _dns;
     private readonly GitHubIpPool _ipPool = new();
     private readonly int _preferredPort;
@@ -161,19 +167,27 @@ public sealed class LocalProxy : IDisposable
         {
             using var owned = client;
             client.NoDelay = true;
-            var head = new HeadReader(client.GetStream(), _idleTimeout, ct);
-            using var _head = head;
-
-            var (requestLine, headers, headTooLarge) = await head.ReadRequestHeadAsync();
-            firstLine = requestLine;
-            if (requestLine is null)
+            byte[] leftover;
+            string? requestLine;
+            List<string> headers;
+            bool headTooLarge;
+            // HeadReader 租的是 32KB 池缓冲。头读完就把剩余字节拷成小数组并立刻归还缓冲，
+            // 不让它随隧道存活到结束——keep-alive 长连接会占着 32KB 好数小时。
+            using (var head = new HeadReader(client.GetStream(), _idleTimeout, ct))
             {
-                if (headTooLarge)
+                (requestLine, headers, headTooLarge) = await head.ReadRequestHeadAsync();
+                firstLine = requestLine;
+                if (requestLine is null)
                 {
-                    await WriteRawAsync(owned.GetStream(), "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                    if (headTooLarge)
+                    {
+                        await WriteRawAsync(owned.GetStream(), "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                    }
+
+                    return;
                 }
 
-                return;
+                leftover = head.LeftoverBytes.ToArray();
             }
 
             string[] parts = requestLine.Split(' ');
@@ -200,7 +214,7 @@ public sealed class LocalProxy : IDisposable
                     return;
                 }
 
-                await RelayAsync(owned.GetStream(), host, port, null, null, head.LeftoverBytes, ct);
+                await RelayAsync(owned.GetStream(), host, port, null, null, leftover, ct);
             }
             else
             {
@@ -230,7 +244,7 @@ public sealed class LocalProxy : IDisposable
 
                 int plainPort = uri.Port < 0 ? (uri.Scheme == "https" ? 443 : 80) : uri.Port;
                 string originLine = $"{parts[0]} {uri.PathAndQuery} {parts[2]}";
-                await RelayAsync(owned.GetStream(), uri.Host, plainPort, headers, originLine, head.LeftoverBytes, ct);
+                await RelayAsync(owned.GetStream(), uri.Host, plainPort, headers, originLine, leftover, ct);
             }
         }
         catch (Exception ex)
@@ -282,6 +296,9 @@ public sealed class LocalProxy : IDisposable
         }
 
         // 体检数据未积累时，退回"上次连通过的 IP"（第二个标签页/再次打开秒开）。
+        // GetPreferredIp 只在 _lastGood 仍有新鲜体检记录时返回，而那个 IP 本就排在 verified
+        // 队首（GetVerifiedCandidates 已剔除它避免重复）——所以这里只补试"verified 全连不通
+        // 之后"的兜底，不会对同一 IP 串行试两遍、白等一个连接超时。preferred 为 null 就不进分支。
         string? preferred = isMainSite && port == 443 ? _ipPool.GetPreferredIp() : null;
         if (upstream is null && preferred is not null)
         {
@@ -309,7 +326,12 @@ public sealed class LocalProxy : IDisposable
             }
             catch (Exception)
             {
-                // 系统 DNS 解析失败，用 DoH。
+                // 停止加速/客户端断开会取消 ct：安静收尾，不写 504、不记 FAILED（与 PumpAsync
+                // 刻意吞 OCE 一致）；其余异常才是真解析失败，交给 DoH 兜底。
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
             }
         }
 
@@ -328,12 +350,22 @@ public sealed class LocalProxy : IDisposable
             }
             catch (Exception)
             {
-                // DoH 也失败，继续兜底。
+                // 同上：取消安静收尾；DoH 真失败才继续往下走 504。
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
             }
         }
 
         if (upstream is null)
         {
+            if (ct.IsCancellationRequested)
+            {
+                // 走到全兜底都未连上、且此刻已被取消：不写 504（客户端早走了）、不记 FAILED。
+                return;
+            }
+
             await WriteRawAsync(clientStream, "HTTP/1.1 504 Gateway Timeout\r\n\r\n");
             if (isMainSite)
             {
@@ -443,6 +475,9 @@ public sealed class LocalProxy : IDisposable
     /// </summary>
     private sealed class HeadReader : System.IDisposable
     {
+        /// <summary>请求行前允许跳过的前导空行上限（RFC 9112 允许若干 CRLF）。</summary>
+        private const int MaxLeadingBlankLines = 8;
+
         private readonly NetworkStream _stream;
         private readonly TimeSpan _idleTimeout;
         private readonly CancellationToken _ct;
@@ -476,7 +511,15 @@ public sealed class LocalProxy : IDisposable
 
         public async Task<(string? RequestLine, List<string> Headers, bool HeadTooLarge)> ReadRequestHeadAsync()
         {
+            // RFC 9112 允许请求行前有若干前导空行（CRLF），应跳过而不是当成断连/空请求。
+            // 客户端一直只发空行不发包则永远读不到请求行——用 MaxLeadingBlankLines 封顶，
+            // 超过就当畸形请求交给上层 400，避免为一个不发请求的连接干等空闲超时。
             string? first = await ReadLineAsync();
+            for (int blanks = 0; first is not null && first.Length == 0 && blanks < MaxLeadingBlankLines; blanks++)
+            {
+                first = await ReadLineAsync();
+            }
+
             if (string.IsNullOrEmpty(first))
             {
                 return (null, [], _headTooLarge);
@@ -530,8 +573,9 @@ public sealed class LocalProxy : IDisposable
                     return line;
                 }
 
-                // 这行还没读完，再收一块。
-                if (_length >= _buffer.Length)
+                // 这行还没读完，再收一块。缓冲满时先压缩（回收已消费前缀），压缩后仍放不下
+                // 才是真·单行超限，置 431。否则一条长请求行中间会被误判成 431。
+                if (_length >= _buffer.Length && !Compact())
                 {
                     _headTooLarge = true;
                     return null;
@@ -544,18 +588,25 @@ public sealed class LocalProxy : IDisposable
             }
         }
 
+        /// <summary>把已消费完的前缀挪到 0 腾出空间；返回是否腾出了至少 1 字节。</summary>
+        private bool Compact()
+        {
+            if (_consumed <= 0)
+            {
+                return false; // 无已消费前缀可回收：一行就超缓冲。
+            }
+
+            Buffer.BlockCopy(_buffer, _consumed, _buffer, 0, _length - _consumed);
+            _length -= _consumed;
+            _lineStart -= _consumed;
+            _consumed = 0;
+            return _length < _buffer.Length;
+        }
+
         private async Task<bool> EnsureBufferCapacityAsync()
         {
-            // 把已消费完的前缀挪到 0，腾出空间；挪不动说明一行就超缓冲，交给上限判断。
-            int freeable = _consumed;
-            int needed = _buffer.Length - _length;
-            if (freeable >= needed)
-            {
-                Buffer.BlockCopy(_buffer, _consumed, _buffer, 0, _length - _consumed);
-                _length -= _consumed;
-                _lineStart -= _consumed;
-                _consumed = 0;
-            }
+            // 先把已消费前缀挪到 0（能腾就腾），再收一块。
+            Compact();
 
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(_ct);
             idle.CancelAfter(_idleTimeout);
@@ -743,6 +794,14 @@ public sealed class LocalProxy : IDisposable
         {
             Task<(TcpClient? Client, string? Ip)> done = await Task.WhenAny(remaining);
             remaining.Remove(done);
+            if (done.IsCanceled)
+            {
+                // 停止加速会 _acceptCts.Cancel()，用 ct 创建的 Task.Run 任务随之 Canceled。
+                // await 它会抛 OperationCanceledException 穿出 RelayAsync（假 FAILED + 赢家
+                // socket 泄漏）。取消即淘汰，继续等其余在途连接，保持收尾安静。
+                continue;
+            }
+
             (TcpClient? Client, string? Ip) result = await done;
             if (result.Client is not null)
             {
@@ -752,6 +811,11 @@ public sealed class LocalProxy : IDisposable
                 // 这里必须显式释放，否则随任务对象被丢弃而泄漏。
                 foreach (Task<(TcpClient? Client, string? Ip)> other in remaining)
                 {
+                    if (other.IsCanceled)
+                    {
+                        continue; // 被外层 ct 取消：任务内 catch 已释放 socket，await 会抛 OCE。
+                    }
+
                     if (other.IsCompleted)
                     {
                         (TcpClient? loserClient, _) = await other;
@@ -856,7 +920,7 @@ public sealed class LocalProxy : IDisposable
         // 非 GitHub 流量的兜底：用户原本手动配了代理且端口此刻有人监听就还回原代理
         // （公司代理环境避免其它站点失联）；原本没配、或原代理已失效（端口没人听——
         // clash 没开之类）一律 DIRECT——把流量指向死端口会让所有非 GitHub 页面卡死。
-        string fallback = ResolveFallback();
+        string fallback = await ResolveFallbackAsync().ConfigureAwait(false);
         string pac = $$"""
 function FindProxyForURL(url, host) {
   if (host == "github.com" || shExpMatch(host, "*.github.com") || shExpMatch(host, "*.githubusercontent.com")) {
@@ -874,16 +938,104 @@ function FindProxyForURL(url, host) {
         await WriteRawAsync(stream, response);
     }
 
-    /// <summary>PAC 兜底：非 GitHub 流量走原手动代理（仅当其端口此刻有人监听），否则 DIRECT。</summary>
-    private string ResolveFallback()
+    /// <summary>
+    /// 从 ProxyServer 原值里挑出可用于 PAC 兜底的 host:port。兼容两种写法：
+    /// 简单形式 "host:port"（对 http/https/ftp 全协议生效）；
+    /// 多协议形式 "http=h1:p1;https=h2:p2;socks=h3:p3"（Windows Internet 选项"高级"常见形态）。
+    /// 多协议形式取 https 段（其次 http）——HTTP 代理能同时服务两种协议，socks 段不能当
+    /// HTTP 代理写进 PAC 的 PROXY 指令。只有 socks、或解析不出 http/https 段时返回 false，
+    /// 让上层安全回落 DIRECT（绝不输出非法的 PROXY 指令把非 GitHub 流量引到坏地址）。
+    /// </summary>
+    public static bool TrySelectFallbackProxy(string? proxyServer, out string host, out int port)
     {
-        if (string.IsNullOrWhiteSpace(OriginalProxyServer))
+        host = string.Empty;
+        port = 0;
+        if (string.IsNullOrWhiteSpace(proxyServer))
+        {
+            return false;
+        }
+
+        string trimmed = proxyServer.Trim();
+        if (!trimmed.Contains('=', StringComparison.Ordinal))
+        {
+            return TryParseProxyEndpoint(trimmed, out host, out port);
+        }
+
+        // 多协议形式：按 ';' 拆段，每段 "协议=host:port"。Windows 不区分 ProxyEnable 下的
+        // 各协议启用状态，这里只认 https 段（其次 http）作为 PAC 兜底代理。
+        string? https = null;
+        string? http = null;
+        foreach (string raw in trimmed.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string segment = raw.Trim();
+            int eq = segment.IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+
+            string scheme = segment[..eq].Trim().ToLowerInvariant();
+            string endpoint = segment[(eq + 1)..].Trim();
+            if (scheme == "https" && https is null)
+            {
+                https = endpoint;
+            }
+            else if (scheme == "http" && http is null)
+            {
+                http = endpoint;
+            }
+        }
+
+        if (https is not null && TryParseProxyEndpoint(https, out host, out port))
+        {
+            return true;
+        }
+
+        if (http is not null && TryParseProxyEndpoint(http, out host, out port))
+        {
+            return true;
+        }
+
+        // 只有 socks（或无法解析）：回落 DIRECT 更安全。
+        return false;
+    }
+
+    /// <summary>解析单个 "host:port" 端点，主机名非空且端口有效才算成功。</summary>
+    private static bool TryParseProxyEndpoint(string endpoint, out string host, out int port)
+    {
+        host = string.Empty;
+        port = 0;
+        string trimmed = endpoint.Trim();
+        int colon = trimmed.LastIndexOf(':');
+        if (colon <= 0 || !int.TryParse(trimmed[(colon + 1)..], out port) || port <= 0 || port > 65535)
+        {
+            return false;
+        }
+
+        host = trimmed[..colon].Trim();
+        return host.Length > 0;
+    }
+
+    /// <summary>PAC 兜底：非 GitHub 流量走原手动代理（仅当其端口此刻有人监听），否则 DIRECT。</summary>
+    private async Task<string> ResolveFallbackAsync()
+    {
+        string origin = OriginalProxyServer.Trim();
+        if (origin.StartsWith(PacFallbackPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            // 用户原本走 PAC 脚本（AutoConfigUrl 有值）。PAC 的 PROXY 指令只能写代理地址、
+            // 无法嵌套另一个 PAC 脚本，且该脚本是浏览器在取本 PAC 之前已经评过的——
+            // 此时对非 GitHub 流量回落 DIRECT 最安全（绝不输出非法的 PROXY 指令引到坏地址）。
+            return "DIRECT";
+        }
+
+        if (!TrySelectFallbackProxy(origin, out string host, out int port))
         {
             return "DIRECT";
         }
 
-        return IsPortListening(OriginalProxyServer)
-            ? $"PROXY {OriginalProxyServer}"
+        string endpoint = $"{host}:{port}";
+        return await IsPortListeningAsync(endpoint).ConfigureAwait(false)
+            ? $"PROXY {endpoint}"
             : "DIRECT"; // 原代理已失效：指向死端口会让所有非 GitHub 页面卡死。
     }
 
@@ -896,30 +1048,28 @@ function FindProxyForURL(url, host) {
 
     /// <summary>探测 host:port 是否有进程在监听（1s 超时），结果缓存 10s。
     /// 用于判断原手动代理是否还活着；连接处理里同步探测很贵，缓存挡住重复探测。</summary>
-    private static bool IsPortListening(string proxyServer)
+    private static async Task<bool> IsPortListeningAsync(string endpoint)
     {
-        string trimmed = proxyServer.Trim();
-        int colon = trimmed.LastIndexOf(':');
-        if (colon <= 0 || !int.TryParse(trimmed[(colon + 1)..], out int port) || port <= 0 || port > 65535)
+        string trimmed = endpoint.Trim();
+        if (!TryParseProxyEndpoint(trimmed, out string host, out int port))
         {
             return false;
         }
 
         lock (_portProbeGate)
         {
-            if (string.Equals(_portProbeServer, proxyServer, StringComparison.Ordinal)
+            if (string.Equals(_portProbeServer, endpoint, StringComparison.Ordinal)
                 && DateTime.UtcNow - _portProbeUtc < PortProbeCacheTtl)
             {
                 return _portProbeResult;
             }
         }
 
-        string host = trimmed[..colon];
-        bool listening = ProbePortOnce(host, port);
+        bool listening = await ProbePortOnceAsync(host, port).ConfigureAwait(false);
 
         lock (_portProbeGate)
         {
-            _portProbeServer = proxyServer;
+            _portProbeServer = endpoint;
             _portProbeResult = listening;
             _portProbeUtc = DateTime.UtcNow;
         }
@@ -927,19 +1077,15 @@ function FindProxyForURL(url, host) {
         return listening;
     }
 
-    /// <summary>真正发起一次探测（1s 超时），不做缓存。</summary>
-    private static bool ProbePortOnce(string host, int port)
+    /// <summary>真正发起一次异步探测（1s 超时），不做缓存。用异步连接而非
+    /// BeginConnect+WaitOne：后者会在 async PAC 下发路径里同步阻塞线程池线程 1s。</summary>
+    private static async Task<bool> ProbePortOnceAsync(string host, int port)
     {
         try
         {
             using var tcp = new TcpClient();
-            var ar = tcp.BeginConnect(host, port, null, null);
-            if (!ar.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(1)))
-            {
-                return false;
-            }
-
-            tcp.EndConnect(ar);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            await tcp.ConnectAsync(host, port, timeout.Token).ConfigureAwait(false);
             return tcp.Connected;
         }
         catch (Exception)

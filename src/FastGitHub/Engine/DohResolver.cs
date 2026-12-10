@@ -154,14 +154,24 @@ public sealed class DohResolver : IDnsLookup, IDisposable
             order = [.. _endpoints];
         }
 
+        // 内置端点只剩 AliDNS 一个：它一旦被冷却，若冷却期内一律跳过，子域解析会整体 504。
+        // 记录本轮是否所有端点都在冷却——那样就对冷却最浅的端点做一次"半开"探测。
+        int coolingCount = order.Count(e => IsFailed(e.Name));
+        bool allCooling = coolingCount == order.Count;
+        DohEndpoint? halfOpen = allCooling
+            ? order.OrderByDescending(e => CoolDownRemaining(e.Name)).First()
+            : null;
+
         foreach (var endpoint in order)
         {
-            if (IsFailed(endpoint.Name))
+            bool isHalfOpenProbe = endpoint == halfOpen;
+            if (IsFailed(endpoint.Name) && !isHalfOpenProbe)
             {
                 continue;
             }
 
             bool coolDownEndpoint = false;
+            bool endpointAnsweredLegitimately = false; // NXDOMAIN/NODATA：端点在线，只是无 A 记录。
             var endpointFailures = new List<string>();
             foreach (var target in Targets(endpoint))
             {
@@ -174,6 +184,12 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                     {
                         Cache(name, ips, ttlSeconds);
                         MoveToFront(endpoint.Name);
+                        // 半开探测成功说明端点已恢复：立即解除冷却，后续解析回到正常路径。
+                        if (isHalfOpenProbe)
+                        {
+                            ClearFailed(endpoint.Name);
+                        }
+
                         return ips;
                     }
 
@@ -191,6 +207,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                     // 域名确实不存在，换本端点的其它 target（IP 直连）也是同样答案，直接下一个端点。
                     endpointFailures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
                     coolDownEndpoint = false;
+                    endpointAnsweredLegitimately = true;
                     break;
                 }
                 catch (DohNoDataException ex)
@@ -200,6 +217,7 @@ public sealed class DohResolver : IDnsLookup, IDisposable
                     // 否则唯一端点被冷却 5 分钟，域名只是暂时没有 IPv4 就整体解析失败。
                     endpointFailures.Add($"{endpoint.Name}/{target.Target} {ex.Message}");
                     coolDownEndpoint = false;
+                    endpointAnsweredLegitimately = true;
                 }
                 catch (Exception ex)
                 {
@@ -209,7 +227,22 @@ public sealed class DohResolver : IDnsLookup, IDisposable
             }
 
             failures.AddRange(endpointFailures);
-            if (coolDownEndpoint)
+            if (isHalfOpenProbe)
+            {
+                // 半开探测：拿到 A 记录即恢复（上面已 ClearFailed）；拿到合法无记录应答说明端点
+                // 在线、只是这个域名没记录，同样解除冷却让后续解析走正常路径；只有真的又传输失败
+                // 才重置冷却、下轮继续半开探测。
+                if (!coolDownEndpoint || endpointAnsweredLegitimately)
+                {
+                    ClearFailed(endpoint.Name);
+                }
+                else
+                {
+                    MarkFailed(endpoint.Name);
+                    RememberLastFailure(endpoint.Name, string.Join("；", endpointFailures));
+                }
+            }
+            else if (coolDownEndpoint)
             {
                 MarkFailed(endpoint.Name);
                 MoveToBack(endpoint.Name);
@@ -383,6 +416,26 @@ public sealed class DohResolver : IDnsLookup, IDisposable
         lock (_gate)
         {
             return _failedUntilUtc.TryGetValue(endpointName, out var until) && until > DateTime.UtcNow;
+        }
+    }
+
+    /// <summary>端点剩余冷却时长（未冷却返回零）。用于挑出"冷却最浅"的端点做半开探测。</summary>
+    private TimeSpan CoolDownRemaining(string endpointName)
+    {
+        lock (_gate)
+        {
+            return _failedUntilUtc.TryGetValue(endpointName, out var until)
+                ? until - DateTime.UtcNow
+                : TimeSpan.Zero;
+        }
+    }
+
+    /// <summary>解除端点冷却：半开探测确认端点恢复时调用，后续解析回到正常路径。</summary>
+    private void ClearFailed(string endpointName)
+    {
+        lock (_gate)
+        {
+            _failedUntilUtc.Remove(endpointName);
         }
     }
 

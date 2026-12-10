@@ -38,17 +38,44 @@ public sealed class AccelerationService : IDisposable
     public event EventHandler? StateChanged;
 
     /// <summary>启动时调用：上次进程没走干净（active.json 残留）就把系统代理与 git 还原回去。</summary>
+    /// <remarks>
+    /// 必须和开/关流水线共用 <see cref="_opGate"/>：App 后台线程里 recover 之后紧跟自动开启，
+    /// 若 recover 不持锁，它会与启动自动开启/用户点开启交错读写注册表（recover 还原旧值与
+    /// Enable 写新值互相覆盖）。持锁后自动开启的 Enable 排队等 recover 完成——正是想要的串行化。
+    /// 不会死锁：recover 不触发 StateChanged（无反向 UI 等待），且调用方在后台线程、同步等待
+    /// 不冻结 UI；给一个 2s 超时兜底，极端情况下放弃 recover 让自动开启照常进行（active.json
+    /// 留给下次启动再试）。本方法也不抛注册表异常——失败只记日志、返回 false，不阻塞自动开启。
+    /// </remarks>
     public bool RecoverIfStale()
     {
-        ActiveState? stale = _activeStateFile.TryRead();
-        if (stale is null)
+        if (!_opGate.Wait(TimeSpan.FromSeconds(2)))
         {
+            System.Diagnostics.Trace.WriteLine("FastGitHub: RecoverIfStale 等待开关锁超时，跳过本次恢复。");
             return false;
         }
 
-        stale.RestoreProxy(_proxyStore);
-        _activeStateFile.Clear();
-        return true;
+        try
+        {
+            ActiveState? stale = _activeStateFile.TryRead();
+            if (stale is null)
+            {
+                return false;
+            }
+
+            stale.RestoreProxy(_proxyStore);
+            _activeStateFile.Clear();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // 注册表读写失败不外抛：fault 掉后台任务会静默跳过随后的自动开启。
+            System.Diagnostics.Trace.WriteLine($"FastGitHub: 恢复上次残留状态失败（不阻塞自动开启）: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            _opGate.Release();
+        }
     }
 
     public void StartAccelerating(int preferredPort)
@@ -156,13 +183,13 @@ public sealed class AccelerationService : IDisposable
             return;
         }
 
-        // 先读用户原值：PAC 的非 GitHub 兜底分支要还回用户原本的手动代理，
+        // 先读用户原值：PAC 的非 GitHub 兜底分支要还回用户原本的出网方式，
         // 否则公司代理环境下开加速后其它站点失联。
         SystemProxyState original = _proxyStore.Read();
 
         var proxy = new LocalProxy(_resolver, preferredPort)
         {
-            OriginalProxyServer = original.Server,
+            OriginalProxyServer = EffectiveOriginProxy(original),
         };
         proxy.Start();
 
@@ -197,6 +224,23 @@ public sealed class AccelerationService : IDisposable
         // 事件改由公共入口在 _opGate.Release() 之后触发（见 RaiseStateChanged）。
     }
 
+    /// <summary>
+    /// 计算开加速前用户的"实际出网方式"，供 PAC 的非 GitHub 兜底分支使用：
+    /// 有 AutoConfigUrl 视作用户原本走 PAC 脚本（记为 pac 形态，加速期间非 GitHub 流量仍交给原脚本）；
+    /// 否则 ProxyEnable=1 才是手动代理（用其 Server）；两者皆无为纯禁用，记 DIRECT。
+    /// 只取 Server 不看 ProxyEnable/AutoConfigUrl 会把 PAC 用户的兜底钉成手动代理地址、
+    /// 把禁用用户的兜底钉成残留的死地址。
+    /// </summary>
+    public static string EffectiveOriginProxy(SystemProxyState original)
+    {
+        if (!string.IsNullOrWhiteSpace(original.AutoConfigUrl))
+        {
+            return $"{LocalProxy.PacFallbackPrefix}{original.AutoConfigUrl.Trim()}";
+        }
+
+        return original.Enable == 1 ? original.Server.Trim() : string.Empty;
+    }
+
     private void StopAcceleratingCore()
     {
         if (!IsAccelerating)
@@ -204,11 +248,20 @@ public sealed class AccelerationService : IDisposable
             return;
         }
 
-        _systemProxy.Restore();
-        _activeStateFile.Clear();
-        _proxy?.Dispose();
-        _proxy = null;
-        IsAccelerating = false;
+        try
+        {
+            _systemProxy.Restore();
+        }
+        finally
+        {
+            // Restore 抛错（注册表读失败等）也不能让端口/体检定时器/状态卡在半开：
+            // 状态收尾放 finally 无条件执行，异常本身继续向外抛（调用方会提示用户）。
+            _activeStateFile.Clear();
+            _proxy?.Dispose();
+            _proxy = null;
+            IsAccelerating = false;
+        }
+
         // 同上：事件移到 _opGate 之外触发，避免持锁时同步回调订阅者造成死锁。
     }
 
@@ -288,10 +341,18 @@ public sealed class AccelerationService : IDisposable
                 {
                     _opGate.Release();
                 }
+
+                // 正常路径：锁已回到自己手里，后台流水线不再持有，安全释放。
+                _opGate.Dispose();
+                _resolver.Dispose();
+                return;
             }
         }
 
-        _opGate.Dispose();
-        _resolver.Dispose();
+        // 超时没拿到锁：后台开/关流水线（StartAcceleratingAsync/StopAcceleratingAsync）仍持
+        // 信号量，它的 finally 里马上会 Release()。此刻 Dispose _opGate 会让那次 Release()
+        // 抛 ObjectDisposedException，把后台任务打成 fault；连带的 _resolver.Dispose() 也可能
+        // 撞上在途 DoH 查询。进程马上退出，这两个都是纯托管资源（无 OS 句柄泄漏风险），
+        // 刻意不 Dispose——交给 OS 在进程退出时统一回收，避免退出路径自己崩。
     }
 }

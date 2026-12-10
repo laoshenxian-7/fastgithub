@@ -19,8 +19,10 @@ public sealed class GitHubIpPool
         "192.30.255.112", "192.30.255.113",
     ];
 
-    /// <summary>质量分有效期：网络实况几分钟一变，体检结果只信 5 分钟内的。</summary>
-    private static readonly TimeSpan QualityTtl = TimeSpan.FromMinutes(5);
+    /// <summary>质量分有效期：网络实况几分钟一变，体检结果只信 6 分钟内的。
+    /// 与体检节奏对齐——忙时（活跃≥2）每 30s 只探 2 个、12 个候选一轮 3 分钟，留足余量，
+    /// 高峰期整池不会在探测一轮之前就整体过期。</summary>
+    private static readonly TimeSpan QualityTtl = TimeSpan.FromMinutes(6);
 
     /// <summary>最近一次连通的地址（跨域名共享；GitHub 主站各域名 IP 段重叠）。</summary>
     private string? _lastGood;
@@ -95,9 +97,17 @@ public sealed class GitHubIpPool
         lock (_gate)
         {
             var now = DateTime.UtcNow;
+            // 钉在队首的 _lastGood 已由调用方单独优先尝试，这里剔除避免对同一 IP 重复试
+            //（白等一个连接超时）。未验证/过期的 _lastGood 不剔除——它本就不在此列表里。
+            bool lastGoodPinned = _lastGood is not null && IsVerifiedFreshLocked(_lastGood, now);
             return StaticCandidates
                 .Where(ip =>
                 {
+                    if (lastGoodPinned && string.Equals(ip, _lastGood, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
                     if (_quality.TryGetValue(ip, out var q))
                     {
                         return q.ExpiresAt > now;
@@ -180,7 +190,11 @@ public sealed class GitHubIpPool
     /// 取本轮体检目标：从候选头部轮转取 count 个（round 递增实现轮换），
     /// 保证每个 IP 每隔几轮都被探到，不偏向列表头部。
     /// </summary>
-    public IReadOnlyList<string> GetProbeTargets(int count, int round)
+    /// <param name="count">本轮实际探测的 IP 数。</param>
+    /// <param name="round">轮换计数（每 tick 递增）。</param>
+    /// <param name="stride">轮换步长（每轮前进几个位置）。与 count 解耦：忙时 count 降到 2、
+    /// 步长仍按空闲节奏前进，否则步长跟着变小会让轮换走不完整圈、部分 IP 长期探不到。</param>
+    public IReadOnlyList<string> GetProbeTargets(int count, int round, int? stride = null)
     {
         var all = GetCandidates();
         if (all.Count == 0)
@@ -188,8 +202,9 @@ public sealed class GitHubIpPool
             return Array.Empty<string>();
         }
 
-        var take = Math.Min(count, all.Count);
-        var start = (round * take) % all.Count;
+        int step = Math.Max(1, stride ?? count);
+        int take = Math.Min(count, all.Count);
+        int start = (round * step) % all.Count;
         var targets = new List<string>(take);
         for (int i = 0; i < take; i++)
         {

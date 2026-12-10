@@ -294,6 +294,148 @@ public sealed class LocalProxyTests : IAsyncLifetime
         Assert.Contains($"PROXY 127.0.0.1:{proxy.Port}", body);
     }
 
+    /// <summary>多协议 ProxyServer（Windows Internet 选项"高级"形态）取 https 段做兜底。</summary>
+    [Fact]
+    public void Fallback_proxy_prefers_https_segment_of_multi_protocol_server()
+    {
+        Assert.True(LocalProxy.TrySelectFallbackProxy(
+            "http=10.0.0.1:8080;https=10.0.0.2:8443;socks=10.0.0.3:1080", out string host, out int port));
+        Assert.Equal("10.0.0.2", host);
+        Assert.Equal(8443, port);
+    }
+
+    /// <summary>多协议只有 http 段时退回 http 段。</summary>
+    [Fact]
+    public void Fallback_proxy_falls_back_to_http_segment_when_no_https()
+    {
+        Assert.True(LocalProxy.TrySelectFallbackProxy(
+            "http=10.0.0.1:8080;socks=10.0.0.3:1080", out string host, out int port));
+        Assert.Equal("10.0.0.1", host);
+        Assert.Equal(8080, port);
+    }
+
+    /// <summary>简单 host:port 形式原样解析。</summary>
+    [Fact]
+    public void Fallback_proxy_parses_simple_host_port()
+    {
+        Assert.True(LocalProxy.TrySelectFallbackProxy("127.0.0.1:7897", out string host, out int port));
+        Assert.Equal("127.0.0.1", host);
+        Assert.Equal(7897, port);
+    }
+
+    /// <summary>只有 socks 段（或解析不出 http/https）返回 false，让兜底安全回落 DIRECT。</summary>
+    [Fact]
+    public void Fallback_proxy_returns_false_for_socks_only()
+    {
+        Assert.False(LocalProxy.TrySelectFallbackProxy("socks=10.0.0.3:1080", out _, out _));
+        Assert.False(LocalProxy.TrySelectFallbackProxy("garbage-no-port", out _, out _));
+        Assert.False(LocalProxy.TrySelectFallbackProxy(null, out _, out _));
+        Assert.False(LocalProxy.TrySelectFallbackProxy(string.Empty, out _, out _));
+    }
+
+    /// <summary>回归 P1：多协议 ProxyServer 曾被 LastIndexOf(':') 切出非法主机名、探测必失败回落 DIRECT。
+    /// 现在取 https 段，端口有人监听时 PAC 兜底应输出该段而不是 DIRECT。</summary>
+    [Fact]
+    public async Task Pac_fallback_uses_https_segment_when_listening()
+    {
+        // 起一个真监听的"原代理"端口，三段都指它，验证 https 段被选中并写进 PAC。
+        using var originProxy = new TcpListener(IPAddress.Loopback, 0);
+        originProxy.Start();
+        int originPort = ((IPEndPoint)originProxy.LocalEndpoint).Port;
+        string multi = $"http=127.0.0.1:{originPort};https=127.0.0.1:{originPort};socks=127.0.0.1:{originPort}";
+
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0)
+        {
+            OriginalProxyServer = multi,
+        };
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+        byte[] buffer = new byte[2048];
+        using var linked = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        int read = await stream.ReadAsync(buffer, linked.Token);
+        string body = Encoding.ASCII.GetString(buffer, 0, read);
+
+        Assert.Contains($"PROXY 127.0.0.1:{originPort}", body);
+    }
+
+    /// <summary>回归 P1：只有 socks 段时兜底必须安全回落 DIRECT（不得输出非法 PROXY 指令）。</summary>
+    [Fact]
+    public async Task Pac_fallback_is_direct_for_socks_only()
+    {
+        using var originProxy = new TcpListener(IPAddress.Loopback, 0);
+        originProxy.Start();
+        int originPort = ((IPEndPoint)originProxy.LocalEndpoint).Port;
+
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0)
+        {
+            OriginalProxyServer = $"socks=127.0.0.1:{originPort}",
+        };
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+        byte[] buffer = new byte[2048];
+        using var linked = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        int read = await stream.ReadAsync(buffer, linked.Token);
+        string body = Encoding.ASCII.GetString(buffer, 0, read);
+
+        Assert.Contains("return \"DIRECT\"", body);
+        Assert.DoesNotContain($"PROXY 127.0.0.1:{originPort}", body);
+    }
+
+    /// <summary>回归 P3-2：请求行前的前导空行（RFC 9112 允许）不再被当成断连。</summary>
+    [Fact]
+    public async Task Leading_blank_lines_before_request_line_are_skipped()
+    {
+        using var proxy = new LocalProxy(new FailingDns(), preferredPort: 0,
+            connectTimeout: TimeSpan.FromSeconds(2), useIpPoolFallback: false);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+        // 两个前导 CRLF 之后才是请求行；能走到上游连接（FixedDns 失败 → 504）就证明请求行被正确解析。
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            "\r\n\r\nCONNECT raw.githubusercontent.com:443 HTTP/1.1\r\nHost: x\r\n\r\n"));
+
+        string head = await ReadResponseHeadAsync(client);
+        Assert.Contains("504", head);
+    }
+
+    /// <summary>回归 P3-3：一条超长请求头在缓冲被多块填满后仍能正确判 431（先压缩回收已消费前缀再判）。</summary>
+    [Fact]
+    public async Task Long_single_header_still_reports_431()
+    {
+        using var proxy = new LocalProxy(new FixedDns("127.0.0.1"), preferredPort: 0);
+        proxy.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        NetworkStream stream = client.GetStream();
+
+        string bigHeader = new string('a', 40 * 1024);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            $"GET http://127.0.0.1/proxy.pac HTTP/1.1\r\nHost: x\r\nX-Big: {bigHeader}\r\n\r\n"));
+
+        byte[] buffer = new byte[4096];
+        string response;
+        try
+        {
+            int read = await stream.ReadAsync(buffer);
+            response = Encoding.ASCII.GetString(buffer, 0, read);
+        }
+        catch (IOException)
+        {
+            response = string.Empty; // 极端情况下服务端直接 RST，也算拒绝。
+        }
+
+        Assert.Contains("431", response);
+    }
+
     /// <summary>每连接独立的请求头缓冲：并发多个连接互不串包（回归：共享 1 字节缓冲的竞争）。</summary>
     [Fact]
     public async Task Concurrent_requests_get_isolated_heads()

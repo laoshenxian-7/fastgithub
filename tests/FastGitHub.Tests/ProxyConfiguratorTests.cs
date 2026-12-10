@@ -1,5 +1,6 @@
 using System.IO;
 using FastGitHub.Engine;
+using FastGitHub.Shell;
 using Xunit;
 
 namespace FastGitHub.Tests;
@@ -94,6 +95,43 @@ public sealed class ProxyConfiguratorTests
         configurator.Enable(18080);
 
         Assert.Equal(1, store.NotifyCount);
+    }
+}
+
+/// <summary>
+/// 回归 P2-6：开加速前用户的"实际出网方式"要分清 PAC / 手动代理 / 纯禁用三种，
+/// 只取 Server 不看 ProxyEnable/AutoConfigUrl 会把 PAC 用户兜底钉成手动代理地址、
+/// 把禁用用户兜底钉成残留死地址。
+/// </summary>
+public sealed class EffectiveOriginProxyTests
+{
+    [Fact]
+    public void AutoConfigUrl_present_is_recorded_as_pac()
+    {
+        var state = new SystemProxyState(0, "127.0.0.1:7897", "x", "http://clash:9090/pac");
+        Assert.Equal("pac=http://clash:9090/pac", AccelerationService.EffectiveOriginProxy(state));
+    }
+
+    [Fact]
+    public void Enabled_manual_proxy_is_recorded_as_server()
+    {
+        var state = new SystemProxyState(1, "127.0.0.1:7897", "x", string.Empty);
+        Assert.Equal("127.0.0.1:7897", AccelerationService.EffectiveOriginProxy(state));
+    }
+
+    [Fact]
+    public void Fully_disabled_proxy_is_recorded_as_direct()
+    {
+        var state = new SystemProxyState(0, "127.0.0.1:7897", "x", string.Empty);
+        Assert.Equal(string.Empty, AccelerationService.EffectiveOriginProxy(state));
+    }
+
+    [Fact]
+    public void Disabled_with_stale_server_and_no_pac_is_direct()
+    {
+        // ProxyEnable=0 且 AutoConfigUrl 空：残留的 Server 是死地址，兜底必须 DIRECT。
+        var state = new SystemProxyState(0, "10.0.0.1:8080", "x", string.Empty);
+        Assert.Equal(string.Empty, AccelerationService.EffectiveOriginProxy(state));
     }
 }
 

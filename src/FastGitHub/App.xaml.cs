@@ -22,6 +22,9 @@ public partial class App : System.Windows.Application
     private Mutex? _instanceMutex;
     private System.Threading.Timer? _trimTimer;
 
+    /// <summary>已挂 Closed 处理器的窗口实例（防止同一窗口反复 Show 时重复挂）。</summary>
+    private MainWindow? _closedHookedWindow;
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -49,7 +52,16 @@ public partial class App : System.Windows.Application
         // 写回去，用户被留在指向死端口的状态。
         _ = Task.Run(async () =>
         {
-            _parts.Acceleration.RecoverIfStale();
+            // recover 失败不能 fault 掉整个后台任务（否则随后的自动开启被静默跳过）：
+            // 包 try 记日志，auto-start 照常执行；残留的 active.json 留给下次启动再试。
+            try
+            {
+                _parts.Acceleration.RecoverIfStale();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.WriteLine($"FastGitHub: 启动恢复上次残留状态失败（不阻塞自动开启）: {ex.Message}");
+            }
 
             if (_parts.Settings.LastEnabled)
             {
@@ -85,6 +97,12 @@ public partial class App : System.Windows.Application
 
         // 启动时显示主窗口，让程序出现在任务栏。
         ShowMainWindow();
+    }
+
+    /// <summary>主窗口关闭（可再 Show 复用）时清引用；每个窗口实例的 Closed 处理器只挂一次。</summary>
+    private void WindowOnClosed(object? sender, EventArgs e)
+    {
+        _parts.Window = null;
     }
 
     private void ToggleAcceleration()
@@ -135,7 +153,14 @@ public partial class App : System.Windows.Application
             _parts.Window.Show();
             _parts.Window.WindowState = WindowState.Normal;
             _parts.Window.Activate();
-            _parts.Window.Closed += (_, _) => _parts.Window = null;
+            // 窗口会被复用（关闭只把引用置 null，再点托盘又 Show 同一窗口），Closed 处理器
+            // 只能在每个窗口实例上挂一次：每次 Show 都 += 会累积出一堆处理器（每次关闭都
+            // 白置一次引用，随窗口复用越积越多）。记住已挂钩的窗口实例，换新窗口才重挂。
+            if (!ReferenceEquals(_closedHookedWindow, _parts.Window))
+            {
+                _parts.Window.Closed += WindowOnClosed;
+                _closedHookedWindow = _parts.Window;
+            }
         });
     }
 
