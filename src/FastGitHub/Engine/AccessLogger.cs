@@ -82,6 +82,8 @@ public sealed class AccessLogger
                 EnsureWriterLocked();
                 _writer!.WriteLine(line);
                 _writer.Flush();
+                // 显式 Flush 保留：日志只记失败/慢/换 IP，频率低、syscall 代价可忽略；
+                // 换来的是失败风暴时 tail 日志实时可见（缓冲态数据不落盘）。
                 _currentBytes += Encoding.UTF8.GetByteCount(line) + 2;
                 if (_currentBytes > MaxFileBytes)
                 {

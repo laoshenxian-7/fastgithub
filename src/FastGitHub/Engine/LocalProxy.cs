@@ -280,9 +280,11 @@ public sealed class LocalProxy : IDisposable
         }
         catch (Exception ex)
         {
-            // 客户端中途断开属于正常情况，连接对象由 using 释放；
-            // 但 relay 中途抛错（隧道中断等）属于异常，记进日志。
-            string? host = TryExtractHost(firstLine);
+            // 只记 relay 阶段的故障（attempts > 0 = 已试过连接批，故障发生在隧道打通
+            // 前后）。本地响应写入（431/403/400/PAC）失败通常是客户端发畸形请求后立刻
+            // 断开，属正常噪声不记——否则 ConnectionReset 签名 + 极短耗时会被误分类成
+            // HandshakeDeath，污染上游失败统计。relay 外的异常（头读取中断等）同样静默。
+            string? host = attempts.Value > 0 ? TryExtractHost(firstLine) : null;
             if (host is not null)
             {
                 // relay 中途抛错的分类：上游连接被重置/中止 + 耗时极短 = 握手刚过就死；
@@ -483,7 +485,10 @@ public sealed class LocalProxy : IDisposable
 
         // CONNECT：先把 ClientHello 预写给上游验活（写成功才回 200）——放在写 200 之前，
         // 换 IP 重连对客户端才无感且可安全换。竞速连上 ≠ 此刻可用：TCP 通不代表握手活。
-        if (headers is null && leftover.Length > 0 && port == 443)
+        // 端口不限 443：非 443 CONNECT（如 :8443）若不转发 leftover，客户端数据被静默
+        // 丢弃、连接挂到空闲超时；非 443 没有换 IP 重连（守卫在 TryReconnect 内），
+        // 写失败按 HandshakeDeath 记日志收尾。
+        if (headers is null && leftover.Length > 0)
         {
             bool delivered = false;
             try
