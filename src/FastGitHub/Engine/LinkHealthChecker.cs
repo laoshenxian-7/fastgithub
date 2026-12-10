@@ -76,9 +76,8 @@ public sealed class LinkHealthChecker : IDisposable
     }
 
     /// <summary>
-    /// 启动预热：对每个活跃域名池的全部候选 IP 并发实测（TCP+TLS+HTTP 三关），
-    /// 把最快的可用 IP 立刻写回池。不等首轮 45s——池必须一开加速就是热的，
-    /// 否则连接只能信任系统 DNS 给的"能连但未必最快"的 IP。
+    /// 启动预热：不等首轮 45s，先跑一轮体检（每池头部 perCycle 个 IP），
+    /// 让主站头部候选一开加速就有实测质量数据；周期体检轮转补齐全池。
     /// 与周期体检共用 _running 互斥：预热在跑时 tick 跳过，预热后 tick 补测。
     /// </summary>
     public async Task WarmUpAsync()
