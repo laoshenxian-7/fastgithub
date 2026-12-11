@@ -72,10 +72,10 @@ Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（�
 
 | 目录 | 大小 | 适用场景 |
 |---|---|---|
-| `publish/FastGitHub.exe` | ~154 MB | **self-contained 单文件**：.NET 运行时 + WPF 原生 DLL 全嵌 exe。拷到任何 Win11 x64 双击就跑，**无需安装任何东西**。适合分发给没装 .NET 的机器。 |
-| `publish-fdd/FastGitHub.exe` | ~239 KB | **框架依赖版**：不嵌运行时，体积缩 680 倍。但目标机器**必须已装 .NET 8 桌面运行时**，否则报 "You must install .NET"。适合内网统一装了 .NET 的机器。 |
+| `publish/FastGitHub.exe` | ~68 MB | **self-contained 单文件（压缩）**：.NET 运行时 + WPF 原生 DLL 全嵌 exe。拷到任何 Win11 x64 双击就跑，**无需安装任何东西**。适合分发给没装 .NET 的机器。启动时解压多花几秒。 |
+| `publish-fdd/FastGitHub.exe` | ~253 KB | **框架依赖版**：不嵌运行时，体积缩约 270 倍。但目标机器**必须已装 .NET 8 桌面运行时**，否则报 "You must install .NET"。适合内网统一装了 .NET 的机器。 |
 
-> 154 MB 里 99.8% 是 .NET 运行时本身，程序代码只有几百 KB。关 ReadyToRun、砍全球化数据等变体实测均无体积变化——self-contained 的下限就是这么大。
+> self-contained 未压缩时约 154 MB，其中 99.8% 是 .NET 运行时本身，程序代码只有几百 KB。开 `EnableCompressionInSingleFile` 后压到约 68 MB（启动时解压，多花几秒）。压缩只在 self-contained 发布时支持（框架依赖版不启用，否则报 NETSDK1176）。
 
 ## 关键约束
 
@@ -94,7 +94,7 @@ Windows 11 桌面小工具：常驻系统托盘，一键加速访问 GitHub（�
 
 # 打包 self-contained 单文件（日常用）
 rm -rf src/FastGitHub/bin src/FastGitHub/obj
-/d/workPrograms/dotnet/dotnet.exe publish src/FastGitHub/FastGitHub.csproj -c Release -r win-x64 -o publish -p:PublishSingleFile=true --nologo
+/d/workPrograms/dotnet/dotnet.exe publish src/FastGitHub/FastGitHub.csproj -c Release -r win-x64 -o publish -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true --nologo
 
 # 打包框架依赖版（目标机器已有 .NET 时用）
 rm -rf src/FastGitHub/bin src/FastGitHub/obj publish-fdd
